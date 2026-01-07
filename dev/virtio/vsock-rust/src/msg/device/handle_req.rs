@@ -39,9 +39,14 @@ use crate::sys::{
     VIRTIO_MSG_FFA_BUS_VERSION_1_0, VIRTIO_MSG_FFA_FEATURE_DIRECT_MSG_TX_SUPP,
     VIRTIO_MSG_REVISION_1,
 };
+#[cfg(feature = "virtio_msg_min_spec_version_alp0")]
+use crate::sys::{
+    VIRTIO_MSG_FFA_EVENT_DELIVERY_TYPE_NOTIF, VIRTIO_MSG_FFA_EVENT_DELIVERY_TYPE_POLL,
+};
 use crate::vsock::VsockRxEvent;
 use crate::FFAClientId;
-use arm_ffa::ARM_FFA_MSG_EXTENDED_ARGS_COUNT;
+use arm_ffa::{is_sending_notifications_supported, ARM_FFA_MSG_EXTENDED_ARGS_COUNT};
+use core::sync::atomic::Ordering;
 use log::debug;
 use log::error;
 use log::trace;
@@ -165,6 +170,28 @@ impl VirtioMsgDevice {
         match req_payload {
             VirtioMsgPayload::BusFFAVersion(req) => {
                 handle_version_request(req, resp);
+            }
+            #[cfg(feature = "virtio_msg_min_spec_version_alp0")]
+            VirtioMsgPayload::BusFFAEventConfigure(req) => {
+                let delivery_ty = u32::from(req.type_);
+
+                let mut use_notifications = delivery_ty == VIRTIO_MSG_FFA_EVENT_DELIVERY_TYPE_NOTIF
+                    && is_sending_notifications_supported();
+                let use_polling = delivery_ty == VIRTIO_MSG_FFA_EVENT_DELIVERY_TYPE_POLL;
+
+                // Trusty's arm_ffa module only supports a 64-bit bitmap
+                if use_notifications && req.notify_id < 64 {
+                    self.ffa_notification_bit.store(u32::from(req.notify_id), Ordering::Relaxed);
+                } else {
+                    let notification_id = req.notify_id;
+                    debug!(
+                        "virtio-msg bus does not support notification IDs larger than 64: {notification_id:?}"
+                    );
+                    use_notifications = false;
+                };
+
+                let success = use_notifications || use_polling;
+                resp.write_bus_ffa_event_configure(success);
             }
             VirtioMsgPayload::BusGetDevices(req) => {
                 let next_offset = 0;

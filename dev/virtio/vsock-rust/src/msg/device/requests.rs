@@ -26,7 +26,10 @@ use crate::msg::device::VSOCK_QUEUE_SIZE;
 #[cfg(feature = "virtio_msg_min_spec_version_alp0")]
 use crate::msg::MAX_NUM_SHM;
 use crate::sys;
-use crate::sys::{VIRTIO_MSG_EVENT_USED, VIRTIO_MSG_TYPE_BUS, VIRTIO_MSG_TYPE_RESPONSE};
+use crate::sys::{
+    VIRTIO_MSG_EVENT_USED, VIRTIO_MSG_FFA_RESULT_ERROR, VIRTIO_MSG_FFA_RESULT_OK,
+    VIRTIO_MSG_TYPE_BUS, VIRTIO_MSG_TYPE_RESPONSE,
+};
 use crate::VsockVirtioFeatures;
 use arm_ffa::ARM_FFA_MSG_EXTENDED_ARGS_COUNT;
 use core::mem::{size_of, size_of_val};
@@ -41,6 +44,8 @@ pub struct VirtioMsgReq<'a> {
 
 pub enum VirtioMsgPayload {
     BusFFAVersion(sys::bus_ffa_version),
+    #[cfg(feature = "virtio_msg_min_spec_version_alp0")]
+    BusFFAEventConfigure(sys::bus_event_configure),
     BusGetDevices(sys::bus_get_devices),
     GetDeviceInfo,
     SetDeviceStatus(sys::set_device_status),
@@ -125,6 +130,10 @@ impl VirtioMsgReq<'_> {
             match id {
                 sys::VIRTIO_MSG_FFA_BUS_VERSION => {
                     VirtioMsgPayload::BusFFAVersion(self.get_v2_payload())
+                }
+                #[cfg(feature = "virtio_msg_min_spec_version_alp0")]
+                sys::VIRTIO_MSG_FFA_BUS_EVENT_CONFIGURE => {
+                    VirtioMsgPayload::BusFFAEventConfigure(self.get_v2_payload())
                 }
                 sys::VIRTIO_MSG_BUS_GET_DEVICES => {
                     VirtioMsgPayload::BusGetDevices(self.get_v2_payload())
@@ -218,6 +227,16 @@ impl VirtioMsgResp<'_> {
         resp.transport_features = 0; /* Currently always zero in spec */
         resp.bus_features = bus_features;
         resp.area_num = MAX_NUM_SHM.try_into().unwrap();
+    }
+
+    #[cfg(feature = "virtio_msg_min_spec_version_alp0")]
+    pub fn write_bus_ffa_event_configure(mut self, success: bool) {
+        let resp = self.as_mut_v2_payload::<sys::bus_event_configure_resp>();
+        resp.result = if success {
+            VIRTIO_MSG_FFA_RESULT_OK.try_into().unwrap()
+        } else {
+            VIRTIO_MSG_FFA_RESULT_ERROR.try_into().unwrap()
+        };
     }
 
     pub fn write_bus_get_devices(self, next_offset: u16, bitmap: u8) {
