@@ -107,6 +107,12 @@ GLOBAL_SHARED_RUSTFLAGS += -C panic=abort -Z link-native-libraries=no
 GLOBAL_SHARED_RUSTFLAGS += -Z panic_abort_tests
 GLOBAL_SHARED_RUSTFLAGS += --deny warnings
 
+# Explicitly enable debug asserts based on debug level.
+# This matches how C does it in lib/libc/include_common/assert.h.
+ifeq ($(shell expr $(DEBUG) \> 1),1)
+GLOBAL_SHARED_RUSTFLAGS += -C debug-assertions
+endif
+
 # Architecture specific compile flags
 ARCH_COMPILEFLAGS :=
 ARCH_CFLAGS :=
