@@ -69,9 +69,7 @@ impl RegionAllocator {
         align: paddr_t,
         zeroed: bool,
     ) -> Option<(paddr_t, NonNull<u8>)> {
-        // TODO: this should be debug_assert!
-        // but right now those are always disabled on Trusty
-        assert!(self.allocs.is_sorted_by_key(|r| r.start));
+        debug_assert!(self.allocs.is_sorted_by_key(|r| r.start));
 
         if size == 0 {
             return None;
@@ -134,8 +132,7 @@ impl RegionAllocator {
 
     pub fn dealloc(&mut self, paddr: paddr_t) {
         assert!(self.region.contains(&paddr));
-        // TODO: this should be debug_assert!
-        assert!(self.allocs.is_sorted_by_key(|r| r.start));
+        debug_assert!(self.allocs.is_sorted_by_key(|r| r.start));
         let idx = self
             .allocs
             .binary_search_by_key(&paddr, |r| r.start)
