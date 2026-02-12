@@ -23,22 +23,33 @@
 
 use crate::msg::device::DeviceState;
 use crate::msg::device::VirtioMsgDevice;
+use crate::msg::device::VirtioUsedEvent;
 use crate::msg::device::VSOCK_QUEUE_SIZE;
 use crate::msg::BusAddress;
 use crate::FFAClientId;
 use alloc::sync::Arc;
+use arm_ffa::signal_notification;
+use core::sync::atomic::Ordering;
+use log::debug;
 use rust_support::spinlock::IRQSpinLock;
 use virtio_drivers_and_devices::transport::DeviceTransport;
 
 pub struct FFAMsgTransport {
     state: Arc<IRQSpinLock<DeviceState>>,
     client_id: u16,
+    notification_bit: Option<u16>,
 }
 
 impl FFAMsgTransport {
     pub fn new(device: &VirtioMsgDevice, client_id: FFAClientId) -> Self {
         let state = device.state.clone();
-        Self { state, client_id }
+        let ffa_notification_bit = device.ffa_notification_bit.load(Ordering::Relaxed);
+        let notification_bit = if ffa_notification_bit == u32::MAX {
+            None
+        } else {
+            Some(ffa_notification_bit.try_into().unwrap())
+        };
+        Self { state, client_id, notification_bit }
     }
 }
 
@@ -67,7 +78,23 @@ impl DeviceTransport for FFAMsgTransport {
         [vq.desc_table, vq.avail_ring, vq.used_ring]
     }
 
-    fn notify(&self, _queue: u16) {
-        // nop for now
+    fn notify(&self, queue: u16) {
+        // If the device bus was configured to use notification-assisted polling then add an entry
+        // for the specified virtqueue to the queue that the device bus pops from when it receives
+        // VIRTIO_MSG_FFA_BUS_EVENT_POLL requests.
+        if let Some(notification_bit) = self.notification_bit {
+            // The device bus pre-allocated virtio_event_queue with an entry for every virtqueue
+            // descriptor in a vsock device so the push_front will not allocate while holding the
+            // spinlock.
+            // TODO: Enqueue the device ID as well. Since the device bus only emulates a single
+            // vsock device for now it's currently not necessary to store this.
+            self.state
+                .lock_save()
+                .virtio_event_queue
+                .push_front(VirtioUsedEvent { vqueue_idx: queue });
+            debug!("emitting FFA notification for vqueue {queue:?}");
+            signal_notification(self.client_id, usize::from(notification_bit))
+                .expect("Failed to signal notification");
+        }
     }
 }
