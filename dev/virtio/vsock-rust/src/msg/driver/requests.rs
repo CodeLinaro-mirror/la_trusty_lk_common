@@ -299,6 +299,10 @@ impl VirtioMsgReq {
         )
     }
 
+    pub fn new_bus_event_poll() -> Self {
+        Self::new_v2_req(sys::VIRTIO_MSG_FFA_BUS_EVENT_POLL, None)
+    }
+
     pub fn get_buf(&self) -> &[u64; ARM_FFA_MSG_EXTENDED_ARGS_COUNT] {
         &self.0
     }
@@ -425,5 +429,17 @@ impl VirtioMsgResp {
 
     pub fn read_bus_area_share(self) -> Result<sys::bus_area_share_resp> {
         self.read_v2_resp(sys::VIRTIO_MSG_FFA_BUS_AREA_SHARE)
+    }
+
+    // VIRTIO_MSG_FFA_BUS_EVENT_POLL requests receive either the same poll message as a response or
+    // a VIRTIO_MSG_EVENT_* message. VIRTIO_MSG_EVENT_AVAIL can only be sent by the driver and vsock
+    // devices cannot change their config space so we should not receive VIRTIO_MSG_EVENT_CONFIG
+    // messages. This means that VIRTIO_MSG_EVENT_USED is the only response we can receive with a
+    // payload.
+    // TODO: Allow returning sys::event_config to support virtio devices other than vsock
+    pub fn read_bus_event_poll(self) -> Result<(u16, sys::event_used)> {
+        let dev_id = sys::virtio_msg::from_bytes(&self.buf).dev_id;
+        let virtio_evt = self.read_v2_resp(sys::VIRTIO_MSG_EVENT_USED)?;
+        Ok((dev_id, virtio_evt))
     }
 }
