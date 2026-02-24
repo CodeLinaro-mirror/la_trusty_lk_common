@@ -22,7 +22,9 @@
  */
 #include <assert.h>
 #include <limits.h>
+#ifndef UTEST_BUILD
 #include <printf.h>
+#endif
 #include <stdarg.h>
 #include <sys/types.h>
 #include <stdio.h>
