@@ -347,8 +347,12 @@ fn start_per_device_threads(device: &'static VirtioMsgDevice, client_id: FFAClie
         .name(c"virtio_vsock_rx")
         .priority(Priority::HIGH)
         .spawn(move || {
-            let ret =
-                crate::vsock::vsock_rx_loop(device_for_rx, transport_kind, Some(vm_ref_for_rx));
+            let ret = crate::vsock::vsock_rx_loop(
+                device_for_rx,
+                transport_kind,
+                Some(vm_ref_for_rx),
+                false, /* use_polling */
+            );
             debug!("vsock_rx_loop returned {ret:?}");
             ret.err().unwrap_or(LkError::NO_ERROR.into()).into_c()
         })

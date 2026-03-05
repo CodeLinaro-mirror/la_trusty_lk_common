@@ -365,7 +365,12 @@ fn driver_init() -> Result<()> {
             .priority(Priority::HIGH)
             .stack_size(stack_size)
             .spawn(move || {
-                let ret = crate::vsock::vsock_rx_loop(device_for_rx, transport_kind, None);
+                let ret = crate::vsock::vsock_rx_loop(
+                    device_for_rx,
+                    transport_kind,
+                    None,
+                    true, /* use_polling */
+                );
                 error!("vsock_rx_loop returned {ret:?}");
                 ret.err().unwrap_or(LkError::NO_ERROR.into()).into_c()
             })
