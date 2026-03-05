@@ -54,6 +54,13 @@ mod transport;
 
 type Result<T> = core::result::Result<T, LkError>;
 
+#[cfg(feature = "virtio_msg_min_spec_version_alp0")]
+#[derive(Debug, PartialEq, Eq, Copy, Clone)]
+enum EventDelivery {
+    Polling,
+    Notifications(usize),
+}
+
 // RECEIVER_ID is an FFA ID so it's only 16 bits, but we use the upper 16 bits as a sentinel to
 // ensure it's been validated.
 static RECEIVER_ID: AtomicU32 = AtomicU32::new(u32::MAX);
