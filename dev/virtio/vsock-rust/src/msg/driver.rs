@@ -30,7 +30,8 @@ use crate::sys::{
 };
 #[cfg(feature = "virtio_msg_min_spec_version_dev2")]
 use crate::sys::{VIRTIO_MSG_FFA_BUS_VERSION_1_0, VIRTIO_MSG_REVISION_1};
-use crate::vsock::{MutexFactory, TransportKind, VsockDevice};
+use crate::vsock::{MutexFactory, TransportKind, VsockDevice, VsockRxEvent};
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use arm_ffa::{
@@ -72,6 +73,11 @@ static RECEIVER_ID: AtomicU32 = AtomicU32::new(u32::MAX);
 
 lazy_static! {
     static ref NEXT_MSG_TOKEN: Mutex<u16> = Mutex::new(1);
+}
+
+lazy_static! {
+    static ref RX_LOOP_EVENTS: Mutex<BTreeMap<DeviceId, Arc<VsockRxEvent>>> =
+        Mutex::new(BTreeMap::new());
 }
 
 fn get_receiver_id() -> u16 {
@@ -357,6 +363,8 @@ fn driver_init() -> Result<()> {
         let manager = VsockConnectionManager::new_with_capacity(driver, 4096);
         let device_for_rx = Arc::new(VsockDevice::new(manager, transport_kind));
         let device_for_tx = device_for_rx.clone();
+        let rx_loop_event = device_for_rx.get_vsock_rx_event();
+        RX_LOOP_EVENTS.lock().insert(dev_id, rx_loop_event);
 
         // In some builds, stack overflows can occur on both threads when using 4k stacks
         let stack_size = 8192usize;
