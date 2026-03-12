@@ -23,6 +23,7 @@ ARCH_x86_COMPILEFLAGS := -target x86_64-$(CLANG_X86_64_TARGET_SYS)-$(CLANG_X86_6
 
 # Set Rust target to match clang target
 ARCH_x86_SUPPORTS_RUST := true
+ARCH_x86_SUPPORTS_RUST_CFI := true
 ifeq (true,$(call TOBOOL,$(TRUSTY_USERSPACE)))
 # TODO(b/493298144): Re-enable the built-in target when it supports CFI
 # but we need to upstream "supported-sanitizers":["cfi"] first
@@ -34,7 +35,6 @@ else
 ARCH_x86_RUST_TARGET := $(LOCAL_DIR)/x86_64-unknown-trusty-kernel.json
 # Use custom toolchain file that disables hardware floating point
 ARCH_x86_RUSTFLAGS := --target=$(ARCH_x86_RUST_TARGET) -Z unstable-options
-ARCH_x86_SUPPORTS_RUST_CFI := true
 endif
 
 endif

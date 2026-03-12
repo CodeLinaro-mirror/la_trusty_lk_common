@@ -49,6 +49,7 @@ ARCH_arm_COMPILEFLAGS += -target arm-$(CLANG_ARM_TARGET_SYS)-$(CLANG_ARM_TARGET_
 
 # Set up custom Rust target to match clang target
 ARCH_arm_SUPPORTS_RUST := true
+ARCH_arm_SUPPORTS_RUST_CFI := true
 ifeq (true,$(call TOBOOL,$(TRUSTY_USERSPACE)))
 # TODO(b/493298144): Re-enable the built-in target when it supports CFI
 # but we need to upstream "supported-sanitizers":["cfi"] first
@@ -59,5 +60,4 @@ else
 # Save the path to custom toolchain so Rust targets targets can depend on it
 ARCH_arm_RUST_TARGET := $(LOCAL_DIR)/armv7-unknown-trusty-kernel.json
 ARCH_arm_RUSTFLAGS := --target=$(ARCH_arm_RUST_TARGET) -Z unstable-options
-ARCH_arm_SUPPORTS_RUST_CFI := true
 endif
