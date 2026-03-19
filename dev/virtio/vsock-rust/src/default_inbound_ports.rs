@@ -38,4 +38,6 @@ const PORT_MAP: &[TipcPort] = &[
     TipcPort::new(21, c"IRemotelyProvisionedComponent/default"),
     #[cfg(feature = "keymint_device")]
     TipcPort::new(22, c"android.hardware.security.keymint.IKeyMintDevice/default"),
+    #[cfg(feature = "hat_seed_provisioning")]
+    TipcPort::new(23, c"com.android.trusty.face.HatSeedProvisioning.V1"),
 ];
