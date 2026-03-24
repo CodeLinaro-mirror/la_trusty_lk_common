@@ -111,52 +111,66 @@ pub(crate) struct VmRef;
 
 const ACTIVE_TIMEOUT: Duration = Duration::from_secs(5);
 
+const fn check_port_name(name: &'static CStr) -> &'static CStr {
+    if name.to_bytes().len() >= IPC_PORT_PATH_MAX as usize {
+        panic!("Port name exceeds the IPC_PORT_PATH_MAX limit");
+    }
+    name
+}
+
 #[derive(Debug, Clone, Copy)]
 struct TipcPort {
     port: u32,
     name: &'static CStr,
 }
 
+impl TipcPort {
+    /// Creates a new TipcPort, with compile-time validation of the name length.
+    const fn new(port: u32, name: &'static CStr) -> Self {
+        Self { port, name: check_port_name(name) }
+    }
+}
+
 const PORT_MAP: &[TipcPort] = &[
     // Reserved privileged ports
     // connections on port zero must send port name in first packet
-    TipcPort { port: 0, name: c"" },
+    TipcPort::new(0, c""),
     // Privileged ports
     #[cfg(feature = "authmgr")]
-    TipcPort { port: 1, name: c"ahss.authmgr.IAuthMgrAuthorization/default.bnd" },
+    TipcPort::new(1, c"ahss.authmgr.IAuthMgrAuthorization/default.bnd"),
     #[cfg(feature = "widevine_aidl_comm")]
-    TipcPort { port: 6, name: c"com.android.trusty.widevine.transact" },
+    TipcPort::new(6, c"com.android.trusty.widevine.transact"),
     #[cfg(feature = "gatekeeper")]
-    TipcPort { port: 8, name: c"com.android.trusty.gatekeeper" },
+    TipcPort::new(8, c"com.android.trusty.gatekeeper"),
     #[cfg(feature = "keymint")]
-    TipcPort { port: 9, name: c"com.android.trusty.keymint" },
+    TipcPort::new(9, c"com.android.trusty.keymint"),
     #[cfg(feature = "vintf_ta")]
-    TipcPort { port: 10, name: c"com.android.trusty.vintf" },
+    TipcPort::new(10, c"com.android.trusty.vintf"),
     #[cfg(feature = "keymint_commservice")]
-    TipcPort { port: 11, name: c"com.android.trusty.keymint.commservice" },
+    TipcPort::new(11, c"com.android.trusty.keymint.commservice"),
     // TODO(b/451194187): Only expose this on desktop.
     #[cfg(feature = "keymint_provisioning")]
-    TipcPort { port: 12, name: c"com.android.trusty.rust.KeyMintProvisioningService.V1" },
+    TipcPort::new(12, c"com.android.trusty.rust.KeyMintProvisioningService.V1"),
     #[cfg(feature = "gatekeeper_with_thal")]
-    TipcPort { port: 13, name: c"android.hardware.gatekeeper.IGatekeeper/default" },
+    TipcPort::new(13, c"android.hardware.gatekeeper.IGatekeeper/default"),
     #[cfg(feature = "placeholder_shared_secret")]
-    TipcPort { port: 14, name: c"android.hardware.security.hwcrypto.sharedsecret/default.bnd" },
+    TipcPort::new(14, c"android.hardware.security.hwcrypto.sharedsecret/default.bnd"),
     #[cfg(feature = "fingerguard")]
-    TipcPort { port: 15, name: c"com.android.desktop.trusty.fingerguard" },
+    TipcPort::new(15, c"com.android.desktop.trusty.fingerguard"),
     #[cfg(feature = "keymint_provisioning_with_thal")]
-    TipcPort { port: 16, name: c"android.trusty.provisioning.IProvisioning/security_vm_keymint" },
+    TipcPort::new(16, c"android.trusty.provisioning.IProvisioning/security_vm_keymint"),
     #[cfg(feature = "cmd_processor_service")]
-    TipcPort { port: 17, name: c"android.trusty.cmdprocessor.ICommandProcessor/default" },
+    TipcPort::new(17, c"android.trusty.cmdprocessor.ICommandProcessor/default"),
     #[cfg(feature = "mem_share_service")]
-    TipcPort { port: 18, name: c"android.trusty.membuf.IMemoryBufferShareVm/default" },
+    TipcPort::new(18, c"android.trusty.membuf.IMemoryBufferShareVm/default"),
     #[cfg(feature = "vm_attestation_service")]
-    TipcPort { port: 19, name: c"android.trusty.vm_attestation.IVmAttestation/default" },
+    TipcPort::new(19, c"android.trusty.vm_attestation.IVmAttestation/default"),
     #[cfg(feature = "secureclock_service")]
-    TipcPort { port: 20, name: c"android.hardware.security.secureclock.ISecureClock/default" },
+    TipcPort::new(20, c"android.hardware.security.secureclock.ISecureClock/default"),
     #[cfg(feature = "remotelyprovisionedcomponent_default")]
-    TipcPort { port: 21, name: c"IRemotelyProvisionedComponent/default" },
+    TipcPort::new(21, c"IRemotelyProvisionedComponent/default"),
     #[cfg(feature = "keymint_device")]
-    TipcPort { port: 22, name: c"android.hardware.security.keymint.IKeyMintDevice/default" },
+    TipcPort::new(22, c"android.hardware.security.keymint.IKeyMintDevice/default"),
 ];
 
 /// Finds the TIPC name associated with a given vsock port number.
@@ -202,24 +216,36 @@ struct TipcToVsockMapping {
     allowed_uuids: &'static [Uuid],
 }
 
+#[cfg(any(feature = "tipc_vsock_forwarder", feature = "tipc_vsock_authmgr"))]
+impl TipcToVsockMapping {
+    const fn new(
+        name: &'static CStr,
+        transport_kind: TransportKind,
+        addr: VsockAddr,
+        allowed_uuids: &'static [Uuid],
+    ) -> Self {
+        Self { name: check_port_name(name), transport_kind, addr, allowed_uuids }
+    }
+}
+
 // TODO (b/433489263): get this from FFA_PARTITION_INFO_GET
 #[allow(dead_code)]
 const TRUSTY_SP_ID: u16 = 0x8001u16;
 
 const TIPC_TO_VSOCK_MAPPINGS: &[TipcToVsockMapping] = &[
     #[cfg(feature = "tipc_vsock_forwarder")]
-    TipcToVsockMapping {
-        name: c"com.android.trusty.vsock.forwarder",
-        transport_kind: TransportKind::DriverFFAMsg(TRUSTY_SP_ID),
-        addr: VsockAddr { cid: 2, port: 0 },
-        allowed_uuids: &[],
-    },
+    TipcToVsockMapping::new(
+        c"com.android.trusty.vsock.forwarder",
+        TransportKind::DriverFFAMsg(TRUSTY_SP_ID),
+        VsockAddr { cid: 2, port: 0 },
+        &[],
+    ),
     #[cfg(feature = "tipc_vsock_authmgr")]
-    TipcToVsockMapping {
-        name: c"ahss.authmgr.IAuthMgrAuthorization/default.bnd",
-        transport_kind: TransportKind::DriverFFAMsg(TRUSTY_SP_ID),
-        addr: VsockAddr { cid: 2, port: 1 },
-        allowed_uuids: &[
+    TipcToVsockMapping::new(
+        c"ahss.authmgr.IAuthMgrAuthorization/default.bnd",
+        TransportKind::DriverFFAMsg(TRUSTY_SP_ID),
+        VsockAddr { cid: 2, port: 1 },
+        &[
             Uuid::new(
                 // trusty/user/app/authmgr/authmgr-fe/app/manifest.json
                 0x9b3c1e9e,
@@ -242,7 +268,7 @@ const TIPC_TO_VSOCK_MAPPINGS: &[TipcToVsockMapping] = &[
                 [0x9c, 0x52, 0x86, 0xdc, 0xe8, 0x00, 0x70, 0x49],
             ),
         ],
-    },
+    ),
 ];
 
 #[allow(dead_code)]
