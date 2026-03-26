@@ -99,18 +99,28 @@ impl Transport for FFAMsgTransport {
         DeviceStatus::from_bits_retain(status)
     }
 
-    fn set_status(&mut self, status: DeviceStatus) {
+    fn try_set_status(&mut self, status: DeviceStatus) -> Result<Option<DeviceStatus>> {
         let req = VirtioMsgReq::new_set_device_status(self.dev_id, status);
-        let resp = send_virtio_msg_request(req).expect("set_device_status request failed");
-        let status = resp
+        let resp = send_virtio_msg_request(req).map_err(|e| {
+            log::error!("set_device_status request failed {e:?}");
+            VirtioError::Unsupported
+        })?;
+        let new_status = resp
             .read_set_device_status()
-            .expect("set_device_status returned invalid response")
+            .map_err(|e| {
+                log::error!("set_device_status returned invalid response {e:?}");
+                VirtioError::Unsupported
+            })?
             .status;
-        if status & VIRTIO_CONFIG_S_NEEDS_RESET != 0 {
-            // TODO: Bubble up an error to allow cleanly resetting the device by dropping the
-            // VirtIOSocket and FFAMsgTransport
-            panic!("virtio-msg device needs reset");
+        if new_status & VIRTIO_CONFIG_S_NEEDS_RESET != 0 {
+            log::error!("virtio-msg device needs reset");
+            return Err(VirtioError::NotReady);
         }
+        Ok(Some(status))
+    }
+
+    fn set_status(&mut self, status: DeviceStatus) {
+        <Self as Transport>::try_set_status(self, status).unwrap();
     }
 
     fn set_guest_page_size(&mut self, _guest_page_size: u32) {
