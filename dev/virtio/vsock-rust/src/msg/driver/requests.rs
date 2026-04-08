@@ -77,7 +77,10 @@ impl VirtioMsgReq {
             } else {
                 *next_token_guard += 1;
             }
-            msg.token = msg_token;
+            #[cfg(feature = "virtio_msg_min_spec_version_alp0")]
+            {
+                msg.token = msg_token;
+            }
             next_token_guard.unlock();
         }
         msg.msg_id = u8::try_from(msg_id).unwrap();
