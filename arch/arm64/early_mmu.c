@@ -59,6 +59,7 @@ static void* early_mmu_paddr_to_kvaddr(paddr_t paddr) {
 static int alloc_page_table(paddr_t* paddrp, uint page_size_shift) {
     const size_t size = 1UL << page_size_shift;
     paddr_t paddr = (paddr_t)boot_alloc_memalign(size, size);
+    ASSERT(paddr <= (1UL << MMU_IDENT_SIZE_SHIFT) - size);
     *paddrp = paddr;
     return 0;
 }
