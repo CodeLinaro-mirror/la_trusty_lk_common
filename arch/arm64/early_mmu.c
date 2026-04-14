@@ -96,16 +96,19 @@ void arch_mmu_map_early(vaddr_t vaddr,
 }
 
 #if ARM64_BOOT_PROTOCOL_X0_MEMSIZE
-static inline void map_trampoline(paddr_t paddr, size_t size) {}
+static inline size_t map_trampoline(paddr_t paddr, size_t size) {
+    return 0;
+}
 
 ulong arm64_get_ram_size(ulong ram_size_or_dtb_addr, paddr_t kernel_paddr) {
     return ram_size_or_dtb_addr;
 }
 #elif ARM64_BOOT_PROTOCOL_X0_DTB
-static void map_trampoline(paddr_t paddr, size_t size) {
+static size_t map_trampoline(paddr_t paddr, size_t size) {
     paddr_t end = paddr + (size - 1);
-    paddr_t i = paddr >> MMU_IDENT_TOP_SHIFT;
+    paddr_t start_i = paddr >> MMU_IDENT_TOP_SHIFT;
     paddr_t end_i = end >> MMU_IDENT_TOP_SHIFT;
+    paddr_t i;
     pte_t attrs = arm64_tagging_supported() ? MMU_PTE_IDENT_FLAGS_TAGGED
                                             : MMU_PTE_IDENT_FLAGS;
 
@@ -115,7 +118,7 @@ static void map_trampoline(paddr_t paddr, size_t size) {
      */
     attrs &= ~MMU_PTE_IDENT_DESCRIPTOR;
 
-    for (; i <= end_i; i++) {
+    for (i = start_i; i <= end_i && i < MMU_PAGE_TABLE_ENTRIES_IDENT; i++) {
         if (!tt_trampoline[i]) {
             int ret = arm64_mmu_map_pt(
                     i << MMU_IDENT_TOP_SHIFT, i << MMU_IDENT_TOP_SHIFT,
@@ -125,19 +128,24 @@ static void map_trampoline(paddr_t paddr, size_t size) {
             ASSERT(!ret);
         }
     }
+
+    return (i - start_i) << MMU_IDENT_TOP_SHIFT;
 }
 
 ulong arm64_get_ram_size(ulong ram_size_or_dtb_addr, paddr_t kernel_paddr) {
     const void *fdt = (const void *)ram_size_or_dtb_addr;
     int offset;
     paddr_t mem_base, mem_size;
+    size_t mapped_size;
 
     /* Make sure device-tree is mapped */
-    map_trampoline(ram_size_or_dtb_addr, FDT_V1_SIZE);
+    mapped_size = map_trampoline(ram_size_or_dtb_addr, FDT_V1_SIZE);
+    ASSERT(mapped_size >= FDT_V1_SIZE);
     if (fdt_magic(fdt) != FDT_MAGIC) {
         panic("No device tree found at %p\n", fdt);
     }
-    map_trampoline(ram_size_or_dtb_addr, fdt_totalsize(fdt));
+    mapped_size = map_trampoline(ram_size_or_dtb_addr, fdt_totalsize(fdt));
+    ASSERT(mapped_size >= fdt_totalsize(fdt));
 
     offset = fdt_node_offset_by_prop_value(fdt, 0, "device_type", "memory", 7);
     if (fdt_helper_get_reg(fdt, offset, 0, &mem_base, &mem_size)) {
