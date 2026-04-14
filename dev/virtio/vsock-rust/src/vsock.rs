@@ -96,6 +96,12 @@ use rust_support::handle_set::HandleSet;
 
 use rust_support::Error as LkError;
 
+// ['PORT_MAP'] and ['TIPC_TO_VSOCK_MAPPINGS'], are found in the src files defined by the
+// 'INBOUND_PORTS_SRC' and 'OUTBOUND_PORTS_SRC' env variables respectively, which are
+// set to `default_inbounds_ports.rs` and `default_outbound_ports.rs` by default.
+include!(concat!(env!("TRUSTY_TOP"), "/", env!("INBOUND_PORTS_SRC")));
+include!(concat!(env!("TRUSTY_TOP"), "/", env!("OUTBOUND_PORTS_SRC")));
+
 use crate::err::Error;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use crate::pci::hal::PciHal;
@@ -130,48 +136,6 @@ impl TipcPort {
         Self { port, name: check_port_name(name) }
     }
 }
-
-const PORT_MAP: &[TipcPort] = &[
-    // Reserved privileged ports
-    // connections on port zero must send port name in first packet
-    TipcPort::new(0, c""),
-    // Privileged ports
-    #[cfg(feature = "authmgr")]
-    TipcPort::new(1, c"ahss.authmgr.IAuthMgrAuthorization/default.bnd"),
-    #[cfg(feature = "widevine_aidl_comm")]
-    TipcPort::new(6, c"com.android.trusty.widevine.transact"),
-    #[cfg(feature = "gatekeeper")]
-    TipcPort::new(8, c"com.android.trusty.gatekeeper"),
-    #[cfg(feature = "keymint")]
-    TipcPort::new(9, c"com.android.trusty.keymint"),
-    #[cfg(feature = "vintf_ta")]
-    TipcPort::new(10, c"com.android.trusty.vintf"),
-    #[cfg(feature = "keymint_commservice")]
-    TipcPort::new(11, c"com.android.trusty.keymint.commservice"),
-    // TODO(b/451194187): Only expose this on desktop.
-    #[cfg(feature = "keymint_provisioning")]
-    TipcPort::new(12, c"com.android.trusty.rust.KeyMintProvisioningService.V1"),
-    #[cfg(feature = "gatekeeper_with_thal")]
-    TipcPort::new(13, c"android.hardware.gatekeeper.IGatekeeper/default"),
-    #[cfg(feature = "placeholder_shared_secret")]
-    TipcPort::new(14, c"android.hardware.security.hwcrypto.sharedsecret/default.bnd"),
-    #[cfg(feature = "fingerguard")]
-    TipcPort::new(15, c"com.android.desktop.trusty.fingerguard"),
-    #[cfg(feature = "keymint_provisioning_with_thal")]
-    TipcPort::new(16, c"android.trusty.provisioning.IProvisioning/security_vm_keymint"),
-    #[cfg(feature = "cmd_processor_service")]
-    TipcPort::new(17, c"android.trusty.cmdprocessor.ICommandProcessor/default"),
-    #[cfg(feature = "mem_share_service")]
-    TipcPort::new(18, c"android.trusty.membuf.IMemoryBufferShareVm/default"),
-    #[cfg(feature = "vm_attestation_service")]
-    TipcPort::new(19, c"android.trusty.vm_attestation.IVmAttestation/default"),
-    #[cfg(feature = "secureclock_service")]
-    TipcPort::new(20, c"android.hardware.security.secureclock.ISecureClock/default"),
-    #[cfg(feature = "remotelyprovisionedcomponent_default")]
-    TipcPort::new(21, c"IRemotelyProvisionedComponent/default"),
-    #[cfg(feature = "keymint_device")]
-    TipcPort::new(22, c"android.hardware.security.keymint.IKeyMintDevice/default"),
-];
 
 /// Finds the TIPC name associated with a given vsock port number.
 fn get_port_name(port: u32) -> Option<&'static CStr> {
@@ -231,45 +195,6 @@ impl TipcToVsockMapping {
 // TODO (b/433489263): get this from FFA_PARTITION_INFO_GET
 #[allow(dead_code)]
 const TRUSTY_SP_ID: u16 = 0x8001u16;
-
-const TIPC_TO_VSOCK_MAPPINGS: &[TipcToVsockMapping] = &[
-    #[cfg(feature = "tipc_vsock_forwarder")]
-    TipcToVsockMapping::new(
-        c"com.android.trusty.vsock.forwarder",
-        TransportKind::DriverFFAMsg(TRUSTY_SP_ID),
-        VsockAddr { cid: 2, port: 0 },
-        &[],
-    ),
-    #[cfg(feature = "tipc_vsock_authmgr")]
-    TipcToVsockMapping::new(
-        c"ahss.authmgr.IAuthMgrAuthorization/default.bnd",
-        TransportKind::DriverFFAMsg(TRUSTY_SP_ID),
-        VsockAddr { cid: 2, port: 1 },
-        &[
-            Uuid::new(
-                // trusty/user/app/authmgr/authmgr-fe/app/manifest.json
-                0x9b3c1e9e,
-                0x1808,
-                0x4b98,
-                [0x8f, 0xa9, 0x85, 0x92, 0xdf, 0xf3, 0xa3, 0x37],
-            ),
-            Uuid::new(
-                // trusty/user/app/authmgr/authmgr-be/lib/manifest.json
-                0x1c966e25,
-                0x7729,
-                0x4122,
-                [0x8f, 0xb6, 0xcc, 0xd2, 0xb6, 0x12, 0x43, 0x0c],
-            ),
-            Uuid::new(
-                // trusty/user/app/sample/vintf/app/manifest.json
-                0xd2d10228,
-                0x107c,
-                0x4f7b,
-                [0x9c, 0x52, 0x86, 0xdc, 0xe8, 0x00, 0x70, 0x49],
-            ),
-        ],
-    ),
-];
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

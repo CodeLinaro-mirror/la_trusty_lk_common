@@ -26,6 +26,14 @@ MODULE_LIBRARY_DEPS := \
 
 # `trusty-std` is for its `#[global_allocator]`.
 
+# see ./README.md for reconfiguring inbound/outbound vsock-bridge ports.
+VSOCK_BRIDGE_INBOUND_PORTS_SRC ?= $(LOCAL_DIR)/src/default_inbound_ports.rs
+MODULE_RUST_ENV += INBOUND_PORTS_SRC=$(VSOCK_BRIDGE_INBOUND_PORTS_SRC)
+undefine VSOCK_BRIDGE_INBOUND_PORTS_SRC
+
+VSOCK_BRIDGE_OUTBOUND_PORTS_SRC ?= $(LOCAL_DIR)/src/default_outbound_ports.rs
+MODULE_RUST_ENV += OUTBOUND_PORTS_SRC=$(VSOCK_BRIDGE_OUTBOUND_PORTS_SRC)
+undefine VSOCK_BRIDGE_OUTBOUND_PORTS_SRC
 
 VSOCK_WITH_VIRTIO_MSG_DEVICE ?= false
 VSOCK_WITH_VIRTIO_MSG_DRIVER ?= false
