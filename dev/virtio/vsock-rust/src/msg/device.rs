@@ -308,7 +308,8 @@ fn start_per_device_threads(device: &'static VirtioMsgDevice, client_id: FFAClie
         virtio_socket_device,
         4096,
     );
-    let vsock_device = VsockDevice::new(manager);
+    let transport_kind = TransportKind::DeviceFFAMsg(client_id);
+    let vsock_device = VsockDevice::new(manager, transport_kind);
 
     // Create a unique name based off the VM ID for the event_source
     let evt_name = "vsock-tx-loop-".to_string() + &client_id.to_string();
@@ -346,11 +347,8 @@ fn start_per_device_threads(device: &'static VirtioMsgDevice, client_id: FFAClie
         .name(c"virtio_vsock_rx")
         .priority(Priority::HIGH)
         .spawn(move || {
-            let ret = crate::vsock::vsock_rx_loop(
-                device_for_rx,
-                TransportKind::DeviceFFAMsg(client_id),
-                Some(vm_ref_for_rx),
-            );
+            let ret =
+                crate::vsock::vsock_rx_loop(device_for_rx, transport_kind, Some(vm_ref_for_rx));
             debug!("vsock_rx_loop returned {ret:?}");
             ret.err().unwrap_or(LkError::NO_ERROR.into()).into_c()
         })
@@ -362,7 +360,7 @@ fn start_per_device_threads(device: &'static VirtioMsgDevice, client_id: FFAClie
         .spawn(move || {
             let ret = crate::vsock::vsock_tx_loop(
                 device_for_tx,
-                TransportKind::DeviceFFAMsg(client_id),
+                transport_kind,
                 Some(evt_client),
                 Some(vm_ref_for_tx),
             );
