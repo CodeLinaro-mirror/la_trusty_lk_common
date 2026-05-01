@@ -127,6 +127,8 @@ _start:
      * (The rest will be mapped in arm64_early_mmu_init)
      */
     adrl    index, _end
+#elif ARM64_BOOT_PROTOCOL_STATIC
+    ldr     index, =(MEMBASE + MEMSIZE)
 #else
     #error Unknown ARM64_BOOT_PROTOCOL
 #endif

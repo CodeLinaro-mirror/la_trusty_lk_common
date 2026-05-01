@@ -256,9 +256,9 @@ static inline void *pmm_alloc_kpage(void) { return pmm_alloc_kpages(1, NULL); }
 size_t pmm_free_kpages(void *ptr, uint count);
 
 /* assign physical addresses and sizes to the dynamic entries in the initial
- * mappings
+ * mappings. Returns whether any mapping was assigned.
  */
-void vm_assign_initial_dynamic(paddr_t kernel_start, size_t ram_size);
+bool vm_assign_initial_dynamic(paddr_t kernel_start, size_t ram_size);
 
 /* map the initial mappings */
 void vm_map_initial_mappings(void);
