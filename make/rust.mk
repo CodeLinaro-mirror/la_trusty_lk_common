@@ -83,7 +83,7 @@ MODULE_RUSTFLAGS += -C metadata=$(MODULE_RUST_STEM)
 
 # Default Rust edition unless otherwise specified
 ifeq ($(MODULE_RUST_EDITION),)
-MODULE_RUST_EDITION := 2021
+MODULE_RUST_EDITION := 2024
 endif
 
 # Details of Edition 2024 don't change from current compiler until release
