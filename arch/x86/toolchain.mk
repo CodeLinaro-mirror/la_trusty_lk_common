@@ -28,12 +28,12 @@ ifeq (true,$(call TOBOOL,$(TRUSTY_USERSPACE)))
 # but we need to upstream "supported-sanitizers":["cfi"] first
 #ARCH_x86_RUSTFLAGS := --target=x86_64-unknown-trusty
 ARCH_x86_RUST_USER_TARGET := $(LOCAL_DIR)/x86_64-unknown-trusty-user.json
-ARCH_x86_RUSTFLAGS := --target=$(ARCH_x86_RUST_USER_TARGET)
+ARCH_x86_RUSTFLAGS := --target=$(ARCH_x86_RUST_USER_TARGET) -Z unstable-options
 else
 # Save the path to custom toolchain so Rust targets targets can depend on it
 ARCH_x86_RUST_TARGET := $(LOCAL_DIR)/x86_64-unknown-trusty-kernel.json
 # Use custom toolchain file that disables hardware floating point
-ARCH_x86_RUSTFLAGS := --target=$(ARCH_x86_RUST_TARGET)
+ARCH_x86_RUSTFLAGS := --target=$(ARCH_x86_RUST_TARGET) -Z unstable-options
 ARCH_x86_SUPPORTS_RUST_CFI := true
 endif
 

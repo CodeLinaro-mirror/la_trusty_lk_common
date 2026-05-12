@@ -54,10 +54,10 @@ ifeq (true,$(call TOBOOL,$(TRUSTY_USERSPACE)))
 # but we need to upstream "supported-sanitizers":["cfi"] first
 #ARCH_arm_RUSTFLAGS := --target=armv7-unknown-trusty
 ARCH_arm_RUST_USER_TARGET := $(LOCAL_DIR)/armv7-unknown-trusty-user.json
-ARCH_arm_RUSTFLAGS := --target=$(ARCH_arm_RUST_USER_TARGET)
+ARCH_arm_RUSTFLAGS := --target=$(ARCH_arm_RUST_USER_TARGET) -Z unstable-options
 else
 # Save the path to custom toolchain so Rust targets targets can depend on it
 ARCH_arm_RUST_TARGET := $(LOCAL_DIR)/armv7-unknown-trusty-kernel.json
-ARCH_arm_RUSTFLAGS := --target=$(ARCH_arm_RUST_TARGET)
+ARCH_arm_RUSTFLAGS := --target=$(ARCH_arm_RUST_TARGET) -Z unstable-options
 ARCH_arm_SUPPORTS_RUST_CFI := true
 endif
