@@ -1280,8 +1280,8 @@ pub(crate) fn vsock_init<T: Transport + 'static + Send, H: Hal + 'static>(
     let device_for_rx = Arc::new(VsockDevice::new(manager));
     let device_for_tx = device_for_rx.clone();
 
-    // In some builds, stack overflows can occur on both threads when using 4k stacks
-    let stack_size = 8192usize;
+    // In some builds, stack overflows can occur on both threads when using 8k stacks
+    let stack_size = 12288usize;
     Builder::new()
         .name(c"virtio_vsock_rx")
         .priority(Priority::HIGH)
