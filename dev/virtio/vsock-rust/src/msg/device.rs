@@ -339,7 +339,7 @@ fn start_per_device_threads(device: &'static VirtioMsgDevice, client_id: FFAClie
     // destruction callback signals the vm_destroyed event
     thread::Builder::new()
         .name(c"virtio_vsock_rx")
-        .priority(Priority::DEFAULT)
+        .priority(Priority::HIGH)
         .spawn(move || {
             let ret = crate::vsock::vsock_rx_loop(
                 device_for_rx,
@@ -353,7 +353,7 @@ fn start_per_device_threads(device: &'static VirtioMsgDevice, client_id: FFAClie
 
     thread::Builder::new()
         .name(c"virtio_vsock_tx")
-        .priority(Priority::DEFAULT)
+        .priority(Priority::HIGH)
         .spawn(move || {
             let ret = crate::vsock::vsock_tx_loop(
                 device_for_tx,

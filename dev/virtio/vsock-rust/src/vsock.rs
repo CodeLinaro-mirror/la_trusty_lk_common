@@ -1284,7 +1284,7 @@ pub(crate) fn vsock_init<T: Transport + 'static + Send, H: Hal + 'static>(
     let stack_size = 12288usize;
     Builder::new()
         .name(c"virtio_vsock_rx")
-        .priority(Priority::DEFAULT)
+        .priority(Priority::HIGH)
         .stack_size(stack_size)
         .spawn(move || {
             // Register interrupt handler when using PCI transport
@@ -1382,7 +1382,7 @@ pub(crate) fn vsock_init<T: Transport + 'static + Send, H: Hal + 'static>(
 
     Builder::new()
         .name(c"virtio_vsock_tx")
-        .priority(Priority::DEFAULT)
+        .priority(Priority::HIGH)
         .stack_size(stack_size)
         .spawn(move || {
             vsock_tx_loop(device_for_tx, transport_kind, None, None)
