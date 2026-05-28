@@ -51,7 +51,7 @@ impl DeviceTransport for FFAMsgTransport {
     }
 
     fn requires_legacy_layout(&self) -> bool {
-        true
+        cfg!(feature = "virtio_legacy_layout")
     }
 
     // virtio-drivers uses this to get the addresses passed to TrustyDeviceHal::dma_map so they must

@@ -129,7 +129,7 @@ impl Transport for FFAMsgTransport {
 
     fn requires_legacy_layout(&self) -> bool {
         // Only support the legacy virtqueue layout for simplicity
-        true
+        cfg!(feature = "virtio_legacy_layout")
     }
 
     fn queue_set(

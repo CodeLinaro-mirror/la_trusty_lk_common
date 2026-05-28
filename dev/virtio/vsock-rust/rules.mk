@@ -209,6 +209,11 @@ MODULE_RUSTFLAGS += \
 
 endif
 
+VSOCK_VIRTIO_MSG_REQUIRES_LEGACY_LAYOUT ?= true
+ifeq (true,$(call TOBOOL,$(VSOCK_VIRTIO_MSG_REQUIRES_LEGACY_LAYOUT)))
+MODULE_RUSTFLAGS += --cfg 'feature="virtio_legacy_layout"'
+endif
+
 MODULE_RUST_USE_CLIPPY := true
 
 # TODO: These are the options used to generate new_bindings.rs from the latest version of the
