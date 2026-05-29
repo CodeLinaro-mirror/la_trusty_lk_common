@@ -233,7 +233,7 @@ struct VsockConnectionRuntime {
 
 struct VsockConnection {
     metadata: VsockConnectionMetadata,
-    runtime: VsockConnectionRuntime,
+    runtime: Mutex<VsockConnectionRuntime>,
 }
 
 impl VsockConnection {
@@ -247,16 +247,16 @@ impl VsockConnection {
         let rx_buffer_len = 2 * PAGE_SIZE;
         Self {
             metadata: VsockConnectionMetadata { peer, local_port },
-            runtime: VsockConnectionRuntime {
+            runtime: Mutex::new(VsockConnectionRuntime {
                 state: VsockConnectionState::VsockOnly,
                 rx_buffer: vec![0u8; rx_buffer_len].into_boxed_slice(),
                 ..Default::default()
-            },
+            }),
         }
     }
 
     fn print_stats(&self) {
-        self.runtime.print_stats(&self.metadata);
+        self.runtime.lock().print_stats(&self.metadata);
     }
 }
 
@@ -336,25 +336,26 @@ enum ConnectionStateAction {
     Remove,
 }
 
-fn vsock_connection_close_all(connections: &mut Vec<VsockConnection>) {
-    for mut c in connections.drain(..) {
-        vsock_connection_close(&c.metadata, &mut c.runtime, ConnectionStateAction::Remove);
+fn vsock_connection_close_all(connections: &mut Vec<Arc<VsockConnection>>) {
+    for c in connections.drain(..) {
+        vsock_connection_close(&c.metadata, &mut c.runtime.lock(), ConnectionStateAction::Remove);
     }
 }
 
 fn vsock_connection_lookup_by(
-    connections: &mut Vec<VsockConnection>,
+    connections: &mut Vec<Arc<VsockConnection>>,
     predicate: impl Fn(&VsockConnection) -> bool,
     f: impl FnOnce(&VsockConnectionMetadata, &mut VsockConnectionRuntime) -> ConnectionStateAction,
 ) -> Result<(), ()> {
-    let index = connections.iter().position(predicate).ok_or(())?;
-    let c = &mut connections[index];
-    let action = f(&c.metadata, &mut c.runtime);
+    let index = connections.iter().position(|c| predicate(c)).ok_or(())?;
+    let c = connections[index].clone();
+    let mut runtime = c.runtime.lock();
+    let action = f(&c.metadata, &mut runtime);
     if action == ConnectionStateAction::None {
         return Ok(());
     }
 
-    if vsock_connection_close(&c.metadata, &mut c.runtime, action) {
+    if vsock_connection_close(&c.metadata, &mut runtime, action) {
         connections.swap_remove(index);
     }
 
@@ -362,7 +363,7 @@ fn vsock_connection_lookup_by(
 }
 
 fn vsock_connection_lookup_peer(
-    connections: &mut Vec<VsockConnection>,
+    connections: &mut Vec<Arc<VsockConnection>>,
     peer: VsockAddr,
     local_port: u32,
     f: impl FnOnce(&VsockConnectionMetadata, &mut VsockConnectionRuntime) -> ConnectionStateAction,
@@ -375,13 +376,13 @@ fn vsock_connection_lookup_peer(
 }
 
 fn vsock_connection_lookup_cookie(
-    connections: &mut Vec<VsockConnection>,
+    connections: &mut Vec<Arc<VsockConnection>>,
     cookie: *mut c_void,
     f: impl FnOnce(&VsockConnectionMetadata, &mut VsockConnectionRuntime) -> ConnectionStateAction,
 ) -> Result<(), ()> {
     vsock_connection_lookup_by(
         connections,
-        |c: &VsockConnection| eq(c.runtime.href.as_ptr().cast::<c_void>(), cookie),
+        |c: &VsockConnection| eq(c.runtime.lock().href.as_ptr().cast::<c_void>(), cookie),
         f,
     )
 }
@@ -458,7 +459,7 @@ pub struct VsockDevice<M>
 where
     M: VsockManager,
 {
-    connections: Mutex<Vec<VsockConnection>>,
+    connections: Mutex<Vec<Arc<VsockConnection>>>,
     handle_set: HandleSet<c_void>,
     connection_manager: Mutex<M>,
     vsock_drop: Arc<Event>,
@@ -517,11 +518,12 @@ where
             return Err(LkError::ERR_ALREADY_EXISTS.into());
         };
 
-        let mut c = VsockConnection::new(peer, local.port);
+        let c = Arc::new(VsockConnection::new(peer, local.port));
         let port_name = get_port_name(local.port).ok_or(LkError::ERR_OUT_OF_RANGE)?;
         if port_name != c"" {
-            c.runtime.tipc_port_name = Some(port_name.to_owned());
-            self.vsock_connect_tipc(transport_kind, &c.metadata, &mut c.runtime)?;
+            let mut runtime = c.runtime.lock();
+            runtime.tipc_port_name = Some(port_name.to_owned());
+            self.vsock_connect_tipc(transport_kind, &c.metadata, &mut runtime)?;
         }
         guard.deref_mut().push(c);
 
@@ -624,7 +626,7 @@ where
         &self,
         port: &TipcToVsockMapping,
         href: &mut HandleRef<c_void>,
-    ) -> Result<VsockConnection, Error> {
+    ) -> Result<Arc<VsockConnection>, Error> {
         debug!("got tipc connection on {:?}", port.name);
 
         // Pick a random unused 32-bit source port; the probability
@@ -648,9 +650,10 @@ where
             }
         }
 
-        let mut c = VsockConnection::new(port.addr, src_port);
-        c.runtime.tipc_port_name = Some(port.name.to_owned());
-        c.runtime.state = VsockConnectionState::TipcOnly;
+        let c = Arc::new(VsockConnection::new(port.addr, src_port));
+        let mut runtime = c.runtime.lock();
+        runtime.tipc_port_name = Some(port.name.to_owned());
+        runtime.state = VsockConnectionState::TipcOnly;
 
         let mut peer_uuid_ptr = core::ptr::null();
         // SAFETY:
@@ -660,7 +663,7 @@ where
         let ret = unsafe {
             ipc_port_accept(
                 href.handle(),
-                &raw mut (*c.runtime.href.as_mut_ptr()).handle,
+                &raw mut (*runtime.href.as_mut_ptr()).handle,
                 &raw mut peer_uuid_ptr,
             )
         };
@@ -677,7 +680,7 @@ where
         let peer_uuid = unsafe { *peer_uuid_ptr };
         if !port.allowed_uuids.is_empty() && !port.allowed_uuids.contains(&peer_uuid) {
             error!("client {:?} not allowed on {:?}: {ret} ", peer_uuid, port.name);
-            c.runtime.href.handle_close();
+            runtime.href.handle_close();
             let _ = cm.force_close(c.metadata.peer, c.metadata.local_port);
             return Err(LkError::ERR_NOT_ALLOWED.into());
         }
@@ -685,10 +688,12 @@ where
         // Initialize the cookie here so vsock_connection_lookup_cookie works
         // correctly past this point. See comment in vsock_connect_tipc w.r.t.
         // the choice of what to use as the cookie.
-        let cookie = c.runtime.href.as_mut_ptr() as *mut c_void;
-        c.runtime.href.set_cookie(cookie);
-        c.runtime.href.set_emask(!0);
-        c.runtime.href.set_id(c.metadata.peer.port);
+        let cookie = runtime.href.as_mut_ptr() as *mut c_void;
+        runtime.href.set_cookie(cookie);
+        runtime.href.set_emask(!0);
+        runtime.href.set_id(c.metadata.peer.port);
+
+        drop(runtime);
 
         debug!("accepted tipc connection on {:?}", port.name);
 
