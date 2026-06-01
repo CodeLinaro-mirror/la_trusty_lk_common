@@ -336,12 +336,6 @@ enum ConnectionStateAction {
     Remove,
 }
 
-fn vsock_connection_close_all(connections: &mut Vec<Arc<VsockConnection>>) {
-    for c in connections.drain(..) {
-        vsock_connection_close(&c.metadata, &mut c.runtime.lock(), ConnectionStateAction::Remove);
-    }
-}
-
 fn vsock_connection_lookup_by(
     connections: &mut Vec<Arc<VsockConnection>>,
     predicate: impl Fn(&VsockConnection) -> bool,
@@ -481,6 +475,17 @@ where
             connection_manager: Mutex::new(manager),
             vsock_drop: Arc::new(Event::new(false, EVENT_FLAG_AUTOUNSIGNAL)),
             rx_event: Arc::new(rx_event),
+        }
+    }
+
+    fn close_all_connections(&self) {
+        let conns = self.connections.lock().drain(..).collect::<Vec<_>>();
+        for c in conns {
+            vsock_connection_close(
+                &c.metadata,
+                &mut c.runtime.lock(),
+                ConnectionStateAction::Remove,
+            );
         }
     }
 
@@ -921,7 +926,7 @@ where
         if event.is_none() {
             if terminate {
                 debug!("stopping vsock_rx_loop");
-                vsock_connection_close_all(&mut device.connections.lock());
+                device.close_all_connections();
                 return Ok(());
             }
 
