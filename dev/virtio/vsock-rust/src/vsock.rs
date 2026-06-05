@@ -198,7 +198,7 @@ const TRUSTY_SP_ID: u16 = 0x8001u16;
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-enum VsockConnectionState {
+enum VsockConnectionStatus {
     #[default]
     Invalid = 0,
     VsockOnly,
@@ -217,7 +217,7 @@ struct VsockConnectionMetadata {
 
 #[derive(Default)]
 struct VsockConnectionRuntime {
-    state: VsockConnectionState,
+    status: VsockConnectionStatus,
     /// This field is mutable because the port name may be received later on port 0.
     tipc_port_name: Option<CString>,
     /// This field is mutable because it is initialized during connection setup,
@@ -248,7 +248,7 @@ impl VsockConnection {
         Self {
             metadata: VsockConnectionMetadata { peer, local_port },
             runtime: Mutex::new(VsockConnectionRuntime {
-                state: VsockConnectionState::VsockOnly,
+                status: VsockConnectionStatus::VsockOnly,
                 rx_buffer: vec![0u8; rx_buffer_len].into_boxed_slice(),
                 ..Default::default()
             }),
@@ -270,22 +270,22 @@ impl VsockConnectionRuntime {
 
     fn print_stats(&self, metadata: &VsockConnectionMetadata) {
         info!(
-            "vsock: tx {:?} ({:>5?}) rx {:?} ({:>5?}) port: {}, remote {}, state {:?}",
+            "vsock: tx {:?} ({:>5?}) rx {:?} ({:>5?}) port: {}, remote {}, status {:?}",
             self.tx_since_rx,
             self.tx_count,
             self.rx_since_tx,
             self.rx_count,
             self.tipc_port_name(),
             metadata.peer.port,
-            self.state
+            self.status
         );
     }
 
     fn tipc_try_send(&mut self) -> Result<(), Error> {
         debug_assert!(self.rx_pending > 0 && self.rx_pending < PAGE_SIZE);
         debug_assert!(
-            self.state == VsockConnectionState::Active
-                || self.state == VsockConnectionState::TipcSendBlocked
+            self.status == VsockConnectionStatus::Active
+                || self.status == VsockConnectionStatus::TipcSendBlocked
         );
 
         let length = self.rx_pending;
@@ -298,7 +298,7 @@ impl VsockConnectionRuntime {
         // the kernel can read `iov_len` bytes.
         let ret = unsafe { ipc_send_msg(self.href.handle(), &mut msg) };
         if ret == LkError::ERR_NOT_ENOUGH_BUFFER.into() {
-            self.state = VsockConnectionState::TipcSendBlocked;
+            self.status = VsockConnectionStatus::TipcSendBlocked;
             return Ok(());
         } else if ret < 0 {
             error!("failed to send {length} bytes to {}: {ret} ", self.tipc_port_name());
@@ -310,7 +310,7 @@ impl VsockConnectionRuntime {
             return Err(LkError::ERR_BAD_LEN.into());
         }
 
-        self.state = VsockConnectionState::Active;
+        self.status = VsockConnectionStatus::Active;
         self.tx_since_rx = 0;
         self.rx_pending = 0;
 
@@ -387,21 +387,21 @@ fn vsock_connection_close(
     action: ConnectionStateAction,
 ) -> bool {
     info!(
-        "remote_port {}, tipc_port_name {}, state {:?}",
+        "remote_port {}, tipc_port_name {}, status {:?}",
         metadata.peer.port,
         runtime.tipc_port_name(),
-        runtime.state
+        runtime.status
     );
 
-    if runtime.state == VsockConnectionState::VsockOnly {
+    if runtime.status == VsockConnectionStatus::VsockOnly {
         info!("tipc vsock only connection closed");
-        runtime.state = VsockConnectionState::TipcClosed;
+        runtime.status = VsockConnectionStatus::TipcClosed;
     }
 
-    if runtime.state == VsockConnectionState::Active
-        || runtime.state == VsockConnectionState::TipcConnecting
-        || runtime.state == VsockConnectionState::TipcSendBlocked
-        || runtime.state == VsockConnectionState::TipcOnly
+    if runtime.status == VsockConnectionStatus::Active
+        || runtime.status == VsockConnectionStatus::TipcConnecting
+        || runtime.status == VsockConnectionStatus::TipcSendBlocked
+        || runtime.status == VsockConnectionStatus::TipcOnly
     {
         // The handle set owns the only reference we have to the handle and
         // handle_set_wait might have already returned a pointer to c
@@ -409,14 +409,15 @@ fn vsock_connection_close(
         runtime.href.handle_close();
         runtime.href.set_cookie(null_mut());
         info!("tipc handle closed");
-        runtime.state = VsockConnectionState::TipcClosed;
+        runtime.status = VsockConnectionStatus::TipcClosed;
     }
-    if action == ConnectionStateAction::Remove && runtime.state == VsockConnectionState::TipcClosed
+    if action == ConnectionStateAction::Remove
+        && runtime.status == VsockConnectionStatus::TipcClosed
     {
         info!("vsock closed");
-        runtime.state = VsockConnectionState::Closed;
+        runtime.status = VsockConnectionStatus::Closed;
     }
-    if runtime.state == VsockConnectionState::Closed && runtime.href.cookie().is_null() {
+    if runtime.status == VsockConnectionStatus::Closed && runtime.href.cookie().is_null() {
         info!("remove connection");
         runtime.print_stats(metadata);
         return true; // remove connection
@@ -658,7 +659,7 @@ where
         let c = Arc::new(VsockConnection::new(port.addr, src_port));
         let mut runtime = c.runtime.lock();
         runtime.tipc_port_name = Some(port.name.to_owned());
-        runtime.state = VsockConnectionState::TipcOnly;
+        runtime.status = VsockConnectionStatus::TipcOnly;
 
         let mut peer_uuid_ptr = core::ptr::null();
         // SAFETY:
@@ -763,7 +764,7 @@ where
             metadata.peer.port
         );
 
-        runtime.state = VsockConnectionState::TipcConnecting;
+        runtime.status = VsockConnectionStatus::TipcConnecting;
 
         // We cannot use the address of the connection as the cookie as it may move.
         // Use the heap address of the `handle_ref` instead as it will not get moved.
@@ -786,7 +787,7 @@ where
         source: VsockAddr,
         destination: VsockAddr,
     ) -> Result<(), Error> {
-        assert_eq!(runtime.state, VsockConnectionState::Active);
+        assert_eq!(runtime.status, VsockConnectionStatus::Active);
 
         // multiple messages may be available when we call recv but we want to forward
         // them on the tipc connection one by one. Pass a slice of the rx_buffer so
@@ -983,7 +984,7 @@ where
                 let lp = destination.port;
                 let _ =
                     vsock_connection_lookup_peer(connections, source, lp, |metadata, runtime| {
-                        debug_assert!(runtime.state == VsockConnectionState::TipcOnly);
+                        debug_assert!(runtime.status == VsockConnectionStatus::TipcOnly);
 
                         if let Err(e) = device.handle_set.attach(&mut runtime.href) {
                             error!("failed to attach connection: {e:?}");
@@ -991,7 +992,7 @@ where
                             return ConnectionStateAction::Remove;
                         }
 
-                        runtime.state = VsockConnectionState::Active;
+                        runtime.status = VsockConnectionStatus::Active;
                         ConnectionStateAction::None
                     })
                     .inspect_err(|_| {
@@ -1005,8 +1006,8 @@ where
                 let lp = destination.port;
                 let _ =
                     vsock_connection_lookup_peer(connections, source, lp, |metadata, runtime| {
-                        let res = match runtime.state {
-                            VsockConnectionState::VsockOnly => device.vsock_connect_on_rx(
+                        let res = match runtime.status {
+                            VsockConnectionStatus::VsockOnly => device.vsock_connect_on_rx(
                                 metadata,
                                 runtime,
                                 transport_kind,
@@ -1014,7 +1015,7 @@ where
                                 source,
                                 destination,
                             ),
-                            VsockConnectionState::Active => device.vsock_rx_channel(
+                            VsockConnectionStatus::Active => device.vsock_rx_channel(
                                 metadata,
                                 runtime,
                                 length,
@@ -1031,12 +1032,12 @@ where
                             //    data in this state.
                             // 2. `TipcSendBlocked`: The TIPC connection is ready but last attempt to
                             //    send data on the connection blocked due to lack of buffer space.
-                            VsockConnectionState::TipcConnecting
-                            | VsockConnectionState::TipcSendBlocked => {
+                            VsockConnectionStatus::TipcConnecting
+                            | VsockConnectionStatus::TipcSendBlocked => {
                                 // TODO (b/443749488): Make whether a port name is expected or not more
-                                // explicit in the VsockConnectionState
+                                // explicit in the VsockConnectionStatus
                                 let port_name_expected = get_port_name(lp) == Some(c"");
-                                if runtime.state == VsockConnectionState::TipcConnecting
+                                if runtime.status == VsockConnectionStatus::TipcConnecting
                                     && port_name_expected
                                 {
                                     warn!("got data while still waiting for tipc connection");
@@ -1058,7 +1059,7 @@ where
                                 }
                             }
                             s => {
-                                error!("got data for connection in state {s:?}");
+                                error!("got data for connection in status {s:?}");
                                 Err(LkError::ERR_BAD_STATE.into())
                             }
                         };
@@ -1177,13 +1178,13 @@ where
 
             if href.emask() & IPC_HANDLE_POLL_READY != 0 {
                 assert_eq!(
-                    runtime.state,
-                    VsockConnectionState::TipcConnecting,
-                    "got poll ready in unexpected state: {:?}",
-                    runtime.state
+                    runtime.status,
+                    VsockConnectionStatus::TipcConnecting,
+                    "got poll ready in unexpected status: {:?}",
+                    runtime.status
                 );
                 info!("connected to {}, remote {:?}", runtime.tipc_port_name(), metadata.peer.port);
-                runtime.state = VsockConnectionState::Active;
+                runtime.status = VsockConnectionStatus::Active;
 
                 // Send a status byte as the first message for ports that expect a TIPC port name in the
                 // first message to signal a successful connection to the client.
@@ -1265,7 +1266,7 @@ where
                 }
             }
             if href.emask() & IPC_HANDLE_POLL_SEND_UNBLOCKED != 0 {
-                assert_eq!(runtime.state, VsockConnectionState::TipcSendBlocked);
+                assert_eq!(runtime.status, VsockConnectionStatus::TipcSendBlocked);
                 assert_ne!(runtime.rx_pending, 0);
 
                 debug!("tipc connection unblocked {}", runtime.tipc_port_name());
