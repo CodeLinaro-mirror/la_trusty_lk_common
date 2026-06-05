@@ -216,7 +216,7 @@ struct VsockConnectionMetadata {
 }
 
 #[derive(Default)]
-struct VsockConnectionRuntime {
+struct VsockConnectionState {
     status: VsockConnectionStatus,
     /// This field is mutable because the port name may be received later on port 0.
     tipc_port_name: Option<CString>,
@@ -233,7 +233,7 @@ struct VsockConnectionRuntime {
 
 struct VsockConnection {
     metadata: VsockConnectionMetadata,
-    runtime: Mutex<VsockConnectionRuntime>,
+    state: Mutex<VsockConnectionState>,
 }
 
 impl VsockConnection {
@@ -247,7 +247,7 @@ impl VsockConnection {
         let rx_buffer_len = 2 * PAGE_SIZE;
         Self {
             metadata: VsockConnectionMetadata { peer, local_port },
-            runtime: Mutex::new(VsockConnectionRuntime {
+            state: Mutex::new(VsockConnectionState {
                 status: VsockConnectionStatus::VsockOnly,
                 rx_buffer: vec![0u8; rx_buffer_len].into_boxed_slice(),
                 ..Default::default()
@@ -256,11 +256,11 @@ impl VsockConnection {
     }
 
     fn print_stats(&self) {
-        self.runtime.lock().print_stats(&self.metadata);
+        self.state.lock().print_stats(&self.metadata);
     }
 }
 
-impl VsockConnectionRuntime {
+impl VsockConnectionState {
     fn tipc_port_name(&self) -> &str {
         self.tipc_port_name
             .as_ref()
@@ -339,17 +339,17 @@ enum ConnectionStateAction {
 fn vsock_connection_lookup_by(
     connections: &mut Vec<Arc<VsockConnection>>,
     predicate: impl Fn(&VsockConnection) -> bool,
-    f: impl FnOnce(&VsockConnectionMetadata, &mut VsockConnectionRuntime) -> ConnectionStateAction,
+    f: impl FnOnce(&VsockConnectionMetadata, &mut VsockConnectionState) -> ConnectionStateAction,
 ) -> Result<(), ()> {
     let index = connections.iter().position(|c| predicate(c)).ok_or(())?;
     let c = connections[index].clone();
-    let mut runtime = c.runtime.lock();
-    let action = f(&c.metadata, &mut runtime);
+    let mut state = c.state.lock();
+    let action = f(&c.metadata, &mut state);
     if action == ConnectionStateAction::None {
         return Ok(());
     }
 
-    if vsock_connection_close(&c.metadata, &mut runtime, action) {
+    if vsock_connection_close(&c.metadata, &mut state, action) {
         connections.swap_remove(index);
     }
 
@@ -360,7 +360,7 @@ fn vsock_connection_lookup_peer(
     connections: &mut Vec<Arc<VsockConnection>>,
     peer: VsockAddr,
     local_port: u32,
-    f: impl FnOnce(&VsockConnectionMetadata, &mut VsockConnectionRuntime) -> ConnectionStateAction,
+    f: impl FnOnce(&VsockConnectionMetadata, &mut VsockConnectionState) -> ConnectionStateAction,
 ) -> Result<(), ()> {
     vsock_connection_lookup_by(
         connections,
@@ -372,54 +372,53 @@ fn vsock_connection_lookup_peer(
 fn vsock_connection_lookup_cookie(
     connections: &mut Vec<Arc<VsockConnection>>,
     cookie: *mut c_void,
-    f: impl FnOnce(&VsockConnectionMetadata, &mut VsockConnectionRuntime) -> ConnectionStateAction,
+    f: impl FnOnce(&VsockConnectionMetadata, &mut VsockConnectionState) -> ConnectionStateAction,
 ) -> Result<(), ()> {
     vsock_connection_lookup_by(
         connections,
-        |c: &VsockConnection| eq(c.runtime.lock().href.as_ptr().cast::<c_void>(), cookie),
+        |c: &VsockConnection| eq(c.state.lock().href.as_ptr().cast::<c_void>(), cookie),
         f,
     )
 }
 
 fn vsock_connection_close(
     metadata: &VsockConnectionMetadata,
-    runtime: &mut VsockConnectionRuntime,
+    state: &mut VsockConnectionState,
     action: ConnectionStateAction,
 ) -> bool {
     info!(
         "remote_port {}, tipc_port_name {}, status {:?}",
         metadata.peer.port,
-        runtime.tipc_port_name(),
-        runtime.status
+        state.tipc_port_name(),
+        state.status
     );
 
-    if runtime.status == VsockConnectionStatus::VsockOnly {
+    if state.status == VsockConnectionStatus::VsockOnly {
         info!("tipc vsock only connection closed");
-        runtime.status = VsockConnectionStatus::TipcClosed;
+        state.status = VsockConnectionStatus::TipcClosed;
     }
 
-    if runtime.status == VsockConnectionStatus::Active
-        || runtime.status == VsockConnectionStatus::TipcConnecting
-        || runtime.status == VsockConnectionStatus::TipcSendBlocked
-        || runtime.status == VsockConnectionStatus::TipcOnly
+    if state.status == VsockConnectionStatus::Active
+        || state.status == VsockConnectionStatus::TipcConnecting
+        || state.status == VsockConnectionStatus::TipcSendBlocked
+        || state.status == VsockConnectionStatus::TipcOnly
     {
         // The handle set owns the only reference we have to the handle and
         // handle_set_wait might have already returned a pointer to c
-        runtime.href.detach();
-        runtime.href.handle_close();
-        runtime.href.set_cookie(null_mut());
+        state.href.detach();
+        state.href.handle_close();
+        state.href.set_cookie(null_mut());
         info!("tipc handle closed");
-        runtime.status = VsockConnectionStatus::TipcClosed;
+        state.status = VsockConnectionStatus::TipcClosed;
     }
-    if action == ConnectionStateAction::Remove
-        && runtime.status == VsockConnectionStatus::TipcClosed
+    if action == ConnectionStateAction::Remove && state.status == VsockConnectionStatus::TipcClosed
     {
         info!("vsock closed");
-        runtime.status = VsockConnectionStatus::Closed;
+        state.status = VsockConnectionStatus::Closed;
     }
-    if runtime.status == VsockConnectionStatus::Closed && runtime.href.cookie().is_null() {
+    if state.status == VsockConnectionStatus::Closed && state.href.cookie().is_null() {
         info!("remove connection");
-        runtime.print_stats(metadata);
+        state.print_stats(metadata);
         return true; // remove connection
     }
     false // keep connection
@@ -482,11 +481,7 @@ where
     fn close_all_connections(&self) {
         let conns = self.connections.lock().drain(..).collect::<Vec<_>>();
         for c in conns {
-            vsock_connection_close(
-                &c.metadata,
-                &mut c.runtime.lock(),
-                ConnectionStateAction::Remove,
-            );
+            vsock_connection_close(&c.metadata, &mut c.state.lock(), ConnectionStateAction::Remove);
         }
     }
 
@@ -527,9 +522,9 @@ where
         let c = Arc::new(VsockConnection::new(peer, local.port));
         let port_name = get_port_name(local.port).ok_or(LkError::ERR_OUT_OF_RANGE)?;
         if port_name != c"" {
-            let mut runtime = c.runtime.lock();
-            runtime.tipc_port_name = Some(port_name.to_owned());
-            self.vsock_connect_tipc(transport_kind, &c.metadata, &mut runtime)?;
+            let mut state = c.state.lock();
+            state.tipc_port_name = Some(port_name.to_owned());
+            self.vsock_connect_tipc(transport_kind, &c.metadata, &mut state)?;
         }
         guard.deref_mut().push(c);
 
@@ -539,7 +534,7 @@ where
     fn vsock_connect_on_rx(
         &self,
         metadata: &VsockConnectionMetadata,
-        runtime: &mut VsockConnectionRuntime,
+        state: &mut VsockConnectionState,
         transport_kind: TransportKind,
         length: usize,
         source: VsockAddr,
@@ -566,10 +561,10 @@ where
         info!("port_name is {port_name:?}");
 
         // should not contain any null bytes
-        runtime.tipc_port_name = CString::new(port_name).ok();
-        info!("tipc port name set to {}", runtime.tipc_port_name());
+        state.tipc_port_name = CString::new(port_name).ok();
+        info!("tipc port name set to {}", state.tipc_port_name());
 
-        self.vsock_connect_tipc(transport_kind, metadata, runtime)
+        self.vsock_connect_tipc(transport_kind, metadata, state)
     }
 
     fn create_tipc_ports(
@@ -657,9 +652,9 @@ where
         }
 
         let c = Arc::new(VsockConnection::new(port.addr, src_port));
-        let mut runtime = c.runtime.lock();
-        runtime.tipc_port_name = Some(port.name.to_owned());
-        runtime.status = VsockConnectionStatus::TipcOnly;
+        let mut state = c.state.lock();
+        state.tipc_port_name = Some(port.name.to_owned());
+        state.status = VsockConnectionStatus::TipcOnly;
 
         let mut peer_uuid_ptr = core::ptr::null();
         // SAFETY:
@@ -669,7 +664,7 @@ where
         let ret = unsafe {
             ipc_port_accept(
                 href.handle(),
-                &raw mut (*runtime.href.as_mut_ptr()).handle,
+                &raw mut (*state.href.as_mut_ptr()).handle,
                 &raw mut peer_uuid_ptr,
             )
         };
@@ -686,7 +681,7 @@ where
         let peer_uuid = unsafe { *peer_uuid_ptr };
         if !port.allowed_uuids.is_empty() && !port.allowed_uuids.contains(&peer_uuid) {
             error!("client {:?} not allowed on {:?}: {ret} ", peer_uuid, port.name);
-            runtime.href.handle_close();
+            state.href.handle_close();
             let _ = cm.force_close(c.metadata.peer, c.metadata.local_port);
             return Err(LkError::ERR_NOT_ALLOWED.into());
         }
@@ -694,12 +689,12 @@ where
         // Initialize the cookie here so vsock_connection_lookup_cookie works
         // correctly past this point. See comment in vsock_connect_tipc w.r.t.
         // the choice of what to use as the cookie.
-        let cookie = runtime.href.as_mut_ptr() as *mut c_void;
-        runtime.href.set_cookie(cookie);
-        runtime.href.set_emask(!0);
-        runtime.href.set_id(c.metadata.peer.port);
+        let cookie = state.href.as_mut_ptr() as *mut c_void;
+        state.href.set_cookie(cookie);
+        state.href.set_emask(!0);
+        state.href.set_id(c.metadata.peer.port);
 
-        drop(runtime);
+        drop(state);
 
         debug!("accepted tipc connection on {:?}", port.name);
 
@@ -710,9 +705,9 @@ where
         &self,
         transport_kind: TransportKind,
         metadata: &VsockConnectionMetadata,
-        runtime: &mut VsockConnectionRuntime,
+        state: &mut VsockConnectionState,
     ) -> Result<(), Error> {
-        let port_name = runtime.tipc_port_name.as_ref().expect("tipc port name has been set");
+        let port_name = state.tipc_port_name.as_ref().expect("tipc port name has been set");
         // invariant: port_name.count_bytes() + 1 <= IPC_PORT_PATH_MAX
         debug_assert!(port_name.count_bytes() < IPC_PORT_PATH_MAX as usize);
         let peer_id = match transport_kind {
@@ -747,34 +742,30 @@ where
                 port_name.as_ptr(),
                 port_name.count_bytes() + 1, /* count_bytes excludes null-byte */
                 IPC_CONNECT_WAIT_FOR_PORT,
-                &mut (*runtime.href.as_mut_ptr()).handle,
+                &mut (*state.href.as_mut_ptr()).handle,
             )
         };
         if ret != 0 {
             warn!(
                 "failed to connect to {}, remote {}, connect err {ret}",
-                runtime.tipc_port_name(),
+                state.tipc_port_name(),
                 metadata.peer.port
             )
         }
 
-        debug!(
-            "wait for connection to {}, remote {}",
-            runtime.tipc_port_name(),
-            metadata.peer.port
-        );
+        debug!("wait for connection to {}, remote {}", state.tipc_port_name(), metadata.peer.port);
 
-        runtime.status = VsockConnectionStatus::TipcConnecting;
+        state.status = VsockConnectionStatus::TipcConnecting;
 
         // We cannot use the address of the connection as the cookie as it may move.
         // Use the heap address of the `handle_ref` instead as it will not get moved.
-        let cookie = runtime.href.as_mut_ptr() as *mut c_void;
-        runtime.href.set_cookie(cookie);
-        runtime.href.set_emask(!0);
-        runtime.href.set_id(metadata.peer.port);
+        let cookie = state.href.as_mut_ptr() as *mut c_void;
+        state.href.set_cookie(cookie);
+        state.href.set_emask(!0);
+        state.href.set_id(metadata.peer.port);
 
-        self.handle_set.attach(&mut runtime.href).map_err(|e| {
-            runtime.href.handle_close();
+        self.handle_set.attach(&mut state.href).map_err(|e| {
+            state.href.handle_close();
             Error::Lk(e)
         })
     }
@@ -782,30 +773,30 @@ where
     fn vsock_rx_channel(
         &self,
         metadata: &VsockConnectionMetadata,
-        runtime: &mut VsockConnectionRuntime,
+        state: &mut VsockConnectionState,
         length: usize,
         source: VsockAddr,
         destination: VsockAddr,
     ) -> Result<(), Error> {
-        assert_eq!(runtime.status, VsockConnectionStatus::Active);
+        assert_eq!(state.status, VsockConnectionStatus::Active);
 
         // multiple messages may be available when we call recv but we want to forward
         // them on the tipc connection one by one. Pass a slice of the rx_buffer so
         // we only drain the number of bytes that correspond to a single vsock event.
-        runtime.rx_pending = self
+        state.rx_pending = self
             .connection_manager
             .lock()
             .deref_mut()
-            .recv(source, destination.port, &mut runtime.rx_buffer[..length])
+            .recv(source, destination.port, &mut state.rx_buffer[..length])
             .unwrap();
 
         // TODO: handle large messages properly
-        assert_eq!(runtime.rx_pending, length);
+        assert_eq!(state.rx_pending, length);
 
-        runtime.rx_count += 1;
-        runtime.rx_since_tx += 1;
+        state.rx_count += 1;
+        state.rx_since_tx += 1;
 
-        runtime.tipc_try_send()?;
+        state.tipc_try_send()?;
 
         self.connection_manager
             .lock()
@@ -982,98 +973,92 @@ where
 
                 let connections = &mut *device.connections.lock();
                 let lp = destination.port;
-                let _ =
-                    vsock_connection_lookup_peer(connections, source, lp, |metadata, runtime| {
-                        debug_assert!(runtime.status == VsockConnectionStatus::TipcOnly);
+                let _ = vsock_connection_lookup_peer(connections, source, lp, |metadata, state| {
+                    debug_assert!(state.status == VsockConnectionStatus::TipcOnly);
 
-                        if let Err(e) = device.handle_set.attach(&mut runtime.href) {
-                            error!("failed to attach connection: {e:?}");
-                            device.vsock_send_reset(metadata.peer, metadata.local_port);
-                            return ConnectionStateAction::Remove;
-                        }
+                    if let Err(e) = device.handle_set.attach(&mut state.href) {
+                        error!("failed to attach connection: {e:?}");
+                        device.vsock_send_reset(metadata.peer, metadata.local_port);
+                        return ConnectionStateAction::Remove;
+                    }
 
-                        runtime.status = VsockConnectionStatus::Active;
-                        ConnectionStateAction::None
-                    })
-                    .inspect_err(|_| {
-                        warn!("got packet for unknown connection");
-                    });
+                    state.status = VsockConnectionStatus::Active;
+                    ConnectionStateAction::None
+                })
+                .inspect_err(|_| {
+                    warn!("got packet for unknown connection");
+                });
             }
             VsockEventType::Received { length } => {
                 debug!("recv destination: {destination:?}");
 
                 let connections = &mut *device.connections.lock();
                 let lp = destination.port;
-                let _ =
-                    vsock_connection_lookup_peer(connections, source, lp, |metadata, runtime| {
-                        let res = match runtime.status {
-                            VsockConnectionStatus::VsockOnly => device.vsock_connect_on_rx(
-                                metadata,
-                                runtime,
-                                transport_kind,
-                                length,
-                                source,
-                                destination,
-                            ),
-                            VsockConnectionStatus::Active => device.vsock_rx_channel(
-                                metadata,
-                                runtime,
-                                length,
-                                source,
-                                destination,
-                            ),
-                            // We requeue a vsock event in these two connection states:
-                            // 1. `TipcConnecting`: The underlying TIPC connection is not yet ready.
-                            //    Requeuing the event here fixes a race condition (b/406418102) and
-                            //    allows the client to use the standard vsock protocol which does not
-                            //    include a way to tell the peer to retry the connection attempt. In the
-                            //    case where the TIPC port name will be sent in the first message the
-                            //    client should wait for the status byte so we send a reset if we get
-                            //    data in this state.
-                            // 2. `TipcSendBlocked`: The TIPC connection is ready but last attempt to
-                            //    send data on the connection blocked due to lack of buffer space.
-                            VsockConnectionStatus::TipcConnecting
-                            | VsockConnectionStatus::TipcSendBlocked => {
-                                // TODO (b/443749488): Make whether a port name is expected or not more
-                                // explicit in the VsockConnectionStatus
-                                let port_name_expected = get_port_name(lp) == Some(c"");
-                                if runtime.status == VsockConnectionStatus::TipcConnecting
-                                    && port_name_expected
-                                {
-                                    warn!("got data while still waiting for tipc connection");
-                                    Err(LkError::ERR_BAD_STATE.into())
-                                } else {
-                                    // requeue pending event.
-                                    pending.push_back(VsockEvent {
-                                        source,
-                                        destination,
-                                        event_type,
-                                        buffer_status,
-                                    });
-                                    // NOTE: on one hand, we want to wait for the tipc connection to become ready
-                                    // or unblocked. on the other, we want to pick up incoming events as soon as we
-                                    // can...
-                                    // TODO: We could wait on an event here rather than sleeping until tipc is ready.
-                                    sleep(TEN_MS);
-                                    Ok(())
-                                }
-                            }
-                            s => {
-                                error!("got data for connection in status {s:?}");
-                                Err(LkError::ERR_BAD_STATE.into())
-                            }
-                        };
-                        if let Err(e) = res {
-                            error!("failed to receive data from vsock connection:  {e:?}");
-                            device.vsock_send_reset(metadata.peer, metadata.local_port);
-
-                            return ConnectionStateAction::Remove;
+                let _ = vsock_connection_lookup_peer(connections, source, lp, |metadata, state| {
+                    let res = match state.status {
+                        VsockConnectionStatus::VsockOnly => device.vsock_connect_on_rx(
+                            metadata,
+                            state,
+                            transport_kind,
+                            length,
+                            source,
+                            destination,
+                        ),
+                        VsockConnectionStatus::Active => {
+                            device.vsock_rx_channel(metadata, state, length, source, destination)
                         }
-                        ConnectionStateAction::None
-                    })
-                    .inspect_err(|_| {
-                        warn!("got packet for unknown connection");
-                    });
+                        // We requeue a vsock event in these two connection states:
+                        // 1. `TipcConnecting`: The underlying TIPC connection is not yet ready.
+                        //    Requeuing the event here fixes a race condition (b/406418102) and
+                        //    allows the client to use the standard vsock protocol which does not
+                        //    include a way to tell the peer to retry the connection attempt. In the
+                        //    case where the TIPC port name will be sent in the first message the
+                        //    client should wait for the status byte so we send a reset if we get
+                        //    data in this state.
+                        // 2. `TipcSendBlocked`: The TIPC connection is ready but last attempt to
+                        //    send data on the connection blocked due to lack of buffer space.
+                        VsockConnectionStatus::TipcConnecting
+                        | VsockConnectionStatus::TipcSendBlocked => {
+                            // TODO (b/443749488): Make whether a port name is expected or not more
+                            // explicit in the VsockConnectionStatus
+                            let port_name_expected = get_port_name(lp) == Some(c"");
+                            if state.status == VsockConnectionStatus::TipcConnecting
+                                && port_name_expected
+                            {
+                                warn!("got data while still waiting for tipc connection");
+                                Err(LkError::ERR_BAD_STATE.into())
+                            } else {
+                                // requeue pending event.
+                                pending.push_back(VsockEvent {
+                                    source,
+                                    destination,
+                                    event_type,
+                                    buffer_status,
+                                });
+                                // NOTE: on one hand, we want to wait for the tipc connection to become ready
+                                // or unblocked. on the other, we want to pick up incoming events as soon as we
+                                // can...
+                                // TODO: We could wait on an event here rather than sleeping until tipc is ready.
+                                sleep(TEN_MS);
+                                Ok(())
+                            }
+                        }
+                        s => {
+                            error!("got data for connection in status {s:?}");
+                            Err(LkError::ERR_BAD_STATE.into())
+                        }
+                    };
+                    if let Err(e) = res {
+                        error!("failed to receive data from vsock connection:  {e:?}");
+                        device.vsock_send_reset(metadata.peer, metadata.local_port);
+
+                        return ConnectionStateAction::Remove;
+                    }
+                    ConnectionStateAction::None
+                })
+                .inspect_err(|_| {
+                    warn!("got packet for unknown connection");
+                });
             }
             VsockEventType::Disconnected { reason } => {
                 debug!("disconnected from peer. reason: {reason:?}");
@@ -1166,25 +1151,25 @@ where
         };
         let connections = &mut *device.connections.lock();
         let cookie = href.cookie();
-        let _ = vsock_connection_lookup_cookie(connections, cookie, |metadata, runtime| {
-            if href.id() != runtime.href.id() {
+        let _ = vsock_connection_lookup_cookie(connections, cookie, |metadata, state| {
+            if href.id() != state.href.id() {
                 panic!(
                     "unexpected id {:?} != {:?} for connection {}",
                     href.id(),
-                    runtime.href.id(),
-                    runtime.tipc_port_name()
+                    state.href.id(),
+                    state.tipc_port_name()
                 );
             }
 
             if href.emask() & IPC_HANDLE_POLL_READY != 0 {
                 assert_eq!(
-                    runtime.status,
+                    state.status,
                     VsockConnectionStatus::TipcConnecting,
                     "got poll ready in unexpected status: {:?}",
-                    runtime.status
+                    state.status
                 );
-                info!("connected to {}, remote {:?}", runtime.tipc_port_name(), metadata.peer.port);
-                runtime.status = VsockConnectionStatus::Active;
+                info!("connected to {}, remote {:?}", state.tipc_port_name(), metadata.peer.port);
+                state.status = VsockConnectionStatus::Active;
 
                 // Send a status byte as the first message for ports that expect a TIPC port name in the
                 // first message to signal a successful connection to the client.
@@ -1208,27 +1193,27 @@ where
 
                 // TODO: add more idiomatic Rust interface
                 // SAFETY:
-                // `runtime.href.handle` is a valid handle to a tipc channel.
+                // `state.href.handle` is a valid handle to a tipc channel.
                 // `ipc_get_msg` can store a message descriptor in `msg_info`.
-                let ret = unsafe { ipc_get_msg(runtime.href.handle(), &mut msg_info) };
+                let ret = unsafe { ipc_get_msg(state.href.handle(), &mut msg_info) };
                 if ret == rust_support::Error::NO_ERROR.into() {
                     let mut iov: iovec_kern = tx_buffer.as_mut().into();
                     let mut msg = ipc_msg_kern::new(&mut iov);
 
                     // SAFETY:
-                    // `runtime.href.handle` is a valid handle to a tipc channel.
+                    // `state.href.handle` is a valid handle to a tipc channel.
                     // `msg_info` holds the results of a successful call to `ipc_get_msg`
                     // using the same handle.
                     let ret =
-                        unsafe { ipc_read_msg(runtime.href.handle(), msg_info.id, 0, &mut msg) };
+                        unsafe { ipc_read_msg(state.href.handle(), msg_info.id, 0, &mut msg) };
 
                     // SAFETY:
                     // `ipc_put_msg` was called with the same handle and msg_info arguments.
-                    unsafe { ipc_put_msg(runtime.href.handle(), msg_info.id) };
+                    unsafe { ipc_put_msg(state.href.handle(), msg_info.id) };
                     if ret >= 0 && ret as usize == msg_info.len {
-                        runtime.tx_count += 1;
-                        runtime.tx_since_rx += 1;
-                        runtime.rx_since_tx = 0;
+                        state.tx_count += 1;
+                        state.tx_since_rx += 1;
+                        state.rx_since_tx = 0;
                         match device.connection_manager.lock().send(
                             metadata.peer,
                             metadata.local_port,
@@ -1240,14 +1225,14 @@ where
                                     debug!(
                                         "failed to send {} bytes from {}. Connection closed",
                                         msg_info.len,
-                                        runtime.tipc_port_name()
+                                        state.tipc_port_name()
                                     );
                                 } else {
                                     // TODO: close connection instead
                                     panic!(
                                         "failed to send {} bytes from {}: {:?}",
                                         msg_info.len,
-                                        runtime.tipc_port_name(),
+                                        state.tipc_port_name(),
                                         err
                                     );
                                 }
@@ -1256,7 +1241,7 @@ where
                                 debug!(
                                     "sent {} bytes from {}",
                                     msg_info.len,
-                                    runtime.tipc_port_name()
+                                    state.tipc_port_name()
                                 );
                             }
                         }
@@ -1266,13 +1251,13 @@ where
                 }
             }
             if href.emask() & IPC_HANDLE_POLL_SEND_UNBLOCKED != 0 {
-                assert_eq!(runtime.status, VsockConnectionStatus::TipcSendBlocked);
-                assert_ne!(runtime.rx_pending, 0);
+                assert_eq!(state.status, VsockConnectionStatus::TipcSendBlocked);
+                assert_ne!(state.rx_pending, 0);
 
-                debug!("tipc connection unblocked {}", runtime.tipc_port_name());
+                debug!("tipc connection unblocked {}", state.tipc_port_name());
 
-                if let Err(e) = runtime.tipc_try_send() {
-                    error!("failed to send pending message to {}: {e:?}", runtime.tipc_port_name());
+                if let Err(e) = state.tipc_try_send() {
+                    error!("failed to send pending message to {}: {e:?}", state.tipc_port_name());
                 }
             }
             if href.emask() & IPC_HANDLE_POLL_HUP != 0 {
@@ -1281,7 +1266,7 @@ where
                 info!("got hup");
                 debug!(
                     "shut down connection {}, {:?}, {:?}",
-                    runtime.tipc_port_name(),
+                    state.tipc_port_name(),
                     metadata.peer,
                     metadata.local_port
                 );
