@@ -24,6 +24,7 @@
 #pragma once
 
 #include <arch/mmu.h>
+#include <arch/ops.h>
 #include <kernel/event.h>
 #include <kernel/mutex.h>
 #include <kernel/thread.h>
@@ -36,6 +37,7 @@
 #include <lib/vmm_obj_service/vmm_obj_service.h>
 #include <lk/init.h>
 #include <panic.h>
+#include <platform/interrupts.h>
 #include <spinlock.h>
 #include <stdio.h>
 #include <streams.h> /* stubs for stdin, stdout, stderr */

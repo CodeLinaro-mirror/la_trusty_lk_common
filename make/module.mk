@@ -23,6 +23,11 @@
 # MODULE_DISABLE_STACK_PROTECTOR : disable stack protector for this module
 # MODULE_DISABLE_SCS : disable shadow call stack for this module
 # MODULE_SKIP_DOCS : skip generating docs for this module
+# MODULE_LIBRARIES : extra .rlib or .so (proc-macro) library files that this module
+#                    requires (Rust-only, internal)
+# MODULE_RLIBS : list of foo=/path/to/libfoo.rlib pairs of Rust crates
+#                (Rust-only, internal) to pass to the compiler that this module
+#                requires; should exactly match the files from MODULE_LIBRARIES
 
 # MODULE_ARM_OVERRIDE_SRCS : list of source files, local path that should be force compiled with ARM (if applicable)
 
@@ -86,7 +91,6 @@ MODULE_DEFINES += MODULE_RUST_ENV=\"$(call clean_defines,$(MODULE_RUST_ENV))\"
 MODULE_DEFINES += MODULE_LDFLAGS=\"$(call clean_defines,$(MODULE_LDFLAGS))\"
 MODULE_DEFINES += MODULE_OPTFLAGS=\"$(call clean_defines,$(MODULE_OPTFLAGS))\"
 MODULE_DEFINES += MODULE_INCLUDES=\"$(call clean_defines,$(MODULE_INCLUDES))\"
-MODULE_DEFINES += MODULE_SRCDEPS=\"$(call clean_defines,$(MODULE_SRCDEPS))\"
 MODULE_DEFINES += MODULE_DEPS=\"$(call clean_defines,$(MODULE_DEPS))\"
 MODULE_DEFINES += MODULE_SRCS=\"$(call clean_defines,$(MODULE_SRCS))\"
 
@@ -379,7 +383,7 @@ $(addsuffix .d,$(MODULE_RSOBJS)):
 
 MODULE_RSSRC := $(filter %.rs,$(MODULE_SRCS))
 $(MODULE_RSOBJS): MODULE := $(MODULE)
-$(MODULE_RSOBJS): $(MODULE_RSSRC) $(MODULE_SRCDEPS) $(MODULE_EXTRA_OBJECTS) $(MODULE_LIBRARIES) $(addsuffix .d,$(MODULE_RSOBJS))
+$(MODULE_RSOBJS): $(MODULE_RSSRC) $(MODULE_SRCDEPS) $(MODULE_EXTRA_OBJECTS) $(MODULE_LIBRARIES) $(addsuffix .d,$(MODULE_RSOBJS)) $(RUSTC)
 	@$(MKDIR)
 	@$(call ECHO,$(MODULE),compiling rust module,$<)
 ifeq ($(call TOBOOL,$(MODULE_RUST_USE_CLIPPY)),true)
@@ -482,5 +486,8 @@ MODULE_RUST_STEM :=
 MODULE_SKIP_DOCS :=
 MODULE_ADD_IMPLICIT_DEPS := true
 MODULE_RUSTFLAGS_CONFIG :=
+MODULE_RLIBS :=
+MODULE_LIBRARIES :=
+MODULE_RUST_ENV :=
 
 endif # QUERY_MODULE (this line should stay after all other processing)

@@ -1,8 +1,24 @@
 # Find the local dir of the make file
 GET_LOCAL_DIR    = $(patsubst %/,%,$(dir $(word $(words $(MAKEFILE_LIST)),$(MAKEFILE_LIST))))
 
-# makes sure the target dir exists
-MKDIR = if [ ! -d $(dir $@) ]; then mkdir -p $(dir $@); fi
+# Ensure the target dir exists.
+#
+# If the path exists but is not a directory, replace it with an empty directory.
+# (Note: this only handles one layer; it won't work if <target_dir>/.. is a
+# file, but this hasn't come up in practice.)
+#
+# If the path exists but is not a directory, remove it. We do this double-check
+# to avoid "Is a directory" errors if we race with another rule in the common
+# case where nothing exists at the target path. If there _was_ something else
+# there, we can still get the spurious errors, but that's rare enough that the
+# noise is worth it to see other errors from rm.
+MKDIR = \
+	if [ ! -d $(@D) ]; then \
+		if [ -L $(@D) ] || { [ -e $(@D) ] && [ ! -d $(@D) ]; }; then \
+			rm -f $(@D); \
+		fi; \
+		mkdir -p $(@D); \
+	fi
 
 # prepends the BUILD_DIR var to each item in the list
 TOBUILDDIR = $(addprefix $(BUILDDIR)/,$(1))

@@ -22,7 +22,6 @@
  */
 
 #![deny(unsafe_op_in_unsafe_fn)]
-use core::ffi::c_int;
 use core::ptr;
 
 use log::debug;
@@ -55,20 +54,22 @@ use rust_support::Error as LkError;
 
 use crate::err::Error;
 use crate::vsock::vsock_init;
-use hal::TrustyHal;
+use crate::vsock::TransportKind;
+use hal::PciHal;
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod arch;
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[path = "pci/unimplemented.rs"]
 mod arch;
-mod hal;
+pub(crate) mod hal;
 
-impl TrustyHal {
+impl PciHal {
     fn init_all_vsocks(
         mut pci_root: PciRoot<impl ConfigurationAccess>,
         pci_size: usize,
         use_hyp_transport: bool,
+        mut get_int_vector: impl FnMut(u8, u8, u8) -> Option<u32>,
     ) -> Result<(), Error> {
         for bus in u8::MIN..=u8::MAX {
             // each bus can use up to one megabyte of address space, make sure we stay in range
@@ -79,6 +80,13 @@ impl TrustyHal {
                 if virtio_device_type(&info) != Some(DeviceType::Socket) {
                     continue;
                 };
+
+                let cell = (bus as u32) << 16
+                    | (device_function.device as u32) << 11
+                    | (device_function.function as u32) << 8;
+                let vector = get_int_vector(bus, device_function.device, device_function.function);
+                log::debug!("initializing vsock device on bus: {}: device {}, function: {}, cell: {:08x} -> vector: {:?}",
+                           bus, device_function.device, device_function.function, cell, vector);
 
                 // Map the BARs of the device into virtual memory. Since the mappings must
                 // outlive the `PciTransport` constructed in `vsock_init` we no make no
@@ -119,9 +127,9 @@ impl TrustyHal {
                     )?)
                 };
 
-                let driver: VirtIOSocket<TrustyHal, SomeTransport, 4096> =
+                let driver: VirtIOSocket<PciHal, SomeTransport, 4096> =
                     VirtIOSocket::new(transport)?;
-                vsock_init(driver, None)?;
+                vsock_init(driver, TransportKind::DriverPCI, vector)?;
             }
         }
         Ok(())
@@ -136,6 +144,7 @@ unsafe fn map_pci_root_and_init_vsock(
     pci_paddr: paddr_t,
     pci_size: usize,
     cfg_size: usize,
+    get_int_vector: impl FnMut(u8, u8, u8) -> Option<u32>,
 ) -> Result<(), Error> {
     // The ECAM is defined in Section 7.2.2 of the PCI Express Base Specification, Revision 2.0.
     // The ECAM size must be a power of two with the exponent between 1 and 8.
@@ -155,7 +164,7 @@ unsafe fn map_pci_root_and_init_vsock(
 
     // Map the PCI configuration space.
     let pci_vaddr = ptr::null_mut();
-    // Safety:
+    // SAFETY:
     // `aspace` is `vmm_get_kernel_aspace()`.
     // `name` is a `&'static CStr`.
     // `pci_paddr` and `pci_size` are safe by this function's safety requirements.
@@ -173,13 +182,13 @@ unsafe fn map_pci_root_and_init_vsock(
     };
     LkError::from_lk(e)?;
 
-    // Safety:
+    // SAFETY:
     // `pci_paddr` and `pci_size` are safe by this function's safety requirements.
     match unsafe { mmio_map_region(pci_paddr, pci_size) } {
         // Ignore not supported which implies that guard is not used.
         Ok(()) | Err(LkError::ERR_NOT_SUPPORTED) | Err(LkError::ERR_INVALID_ARGS) => {}
         Err(err) => {
-            log::error!("mmio_map_region returned unexpected error: {:?}", err);
+            log::error!("mmio_map_region returned unexpected error: {err:?}");
             return Err(Error::Lk(err));
         }
     }
@@ -195,17 +204,17 @@ unsafe fn map_pci_root_and_init_vsock(
         #[cfg(target_arch = "x86_64")]
         {
             let pci_root = PciRoot::new(HypCam::new(pci_paddr, cam));
-            TrustyHal::init_all_vsocks(pci_root, pci_size, use_hyp_transport)?;
+            PciHal::init_all_vsocks(pci_root, pci_size, use_hyp_transport, get_int_vector)?;
         }
     } else {
-        // Safety:
+        // SAFETY:
         // `pci_paddr` is a valid physical address to the base of the MMIO region.
         // `pci_vaddr` is the mapped virtual address of that.
         // `pci_paddr` has `'static` lifetime, and `pci_vaddr` is never unmapped,
         // so it, too, has `'static` lifetime.
         // We also check that the `cam` size is valid.
         let pci_root = PciRoot::new(unsafe { MmioCam::new(pci_vaddr.cast(), cam) });
-        TrustyHal::init_all_vsocks(pci_root, pci_size, use_hyp_transport)?;
+        PciHal::init_all_vsocks(pci_root, pci_size, use_hyp_transport, get_int_vector)?;
     }
     Ok(())
 }
@@ -213,19 +222,13 @@ unsafe fn map_pci_root_and_init_vsock(
 /// # Safety
 ///
 /// See [`map_pci_root_and_init_vsock`].
-#[no_mangle]
-pub unsafe extern "C" fn pci_init_mmio(
+pub unsafe fn pci_init_mmio_with_interrupt_callback(
     pci_paddr: paddr_t,
     pci_size: usize,
     cfg_size: usize,
-) -> c_int {
+    get_int_vector: impl FnMut(u8, u8, u8) -> Option<u32>,
+) -> Result<(), Error> {
     debug!("initializing vsock: pci_paddr 0x{pci_paddr:x}, pci_size 0x{pci_size:x}");
-    || -> Result<(), Error> {
-        // Safety: Delegated to `map_pci_root_and_init_vsock`.
-        unsafe { map_pci_root_and_init_vsock(pci_paddr, pci_size, cfg_size) }?;
-        Ok(())
-    }()
-    .err()
-    .unwrap_or(LkError::NO_ERROR.into())
-    .into_c()
+    // SAFETY: Delegated to `map_pci_root_and_init_vsock`.
+    unsafe { map_pci_root_and_init_vsock(pci_paddr, pci_size, cfg_size, get_int_vector) }
 }

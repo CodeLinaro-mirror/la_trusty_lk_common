@@ -130,14 +130,19 @@ static void vm_init_postheap(uint level)
     }
 }
 
-void vm_assign_initial_dynamic(paddr_t kernel_start, size_t ram_size)
+bool vm_assign_initial_dynamic(paddr_t kernel_start, size_t ram_size)
 {
+    bool assigned = false;
+
     for (struct mmu_initial_mapping *m = mmu_initial_mappings; m->size; m++) {
         if (m->flags & MMU_INITIAL_MAPPING_FLAG_DYNAMIC) {
             m->phys = kernel_start;
             m->size = ram_size;
+            assigned = true;
         }
     }
+
+    return assigned;
 }
 
 void vm_map_initial_mappings(void)

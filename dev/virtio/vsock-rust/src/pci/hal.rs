@@ -63,9 +63,9 @@ lazy_static! {
 // virtio-drivers requires 4k pages, check that we meet requirement
 const_assert_eq!(PAGE_SIZE, rust_support::mmu::PAGE_SIZE as usize);
 
-pub struct TrustyHal;
+pub struct PciHal;
 
-impl TrustyHal {
+impl PciHal {
     pub fn mmio_alloc(
         pci_root: &mut PciRoot<impl ConfigurationAccess>,
         device_function: DeviceFunction,
@@ -100,7 +100,7 @@ impl TrustyHal {
                     // Ignore not supported which implies that guard is not used.
                     Ok(()) | Err(LkError::ERR_NOT_SUPPORTED) | Err(LkError::ERR_INVALID_ARGS) => {}
                     Err(err) => {
-                        log::error!("mmio_map_region returned unexpected error: {:?}", err);
+                        log::error!("mmio_map_region returned unexpected error: {err:?}");
                         return Err(Error::Lk(err));
                     }
                 }
@@ -116,17 +116,14 @@ impl TrustyHal {
     }
 }
 
-// Safety: TrustyHal is stateless and thus trivially safe to send to another thread
-unsafe impl Send for TrustyHal {}
-
 // Safety: See function specific comments
-unsafe impl Hal for TrustyHal {
+unsafe impl Hal for PciHal {
     // Safety:
     // Function either returns a non-null, properly aligned pointer or panics the kernel.
     // The call to `vmm_alloc_contiguous` ensures that the pointed to memory is zeroed.
     fn dma_alloc(pages: usize, direction: BufferDirection) -> (PhysAddr, NonNull<u8>) {
         let size = pages * PAGE_SIZE;
-        let (paddr, vaddr) = crate::hal::dma_alloc(pages, direction);
+        let (paddr, vaddr) = crate::hal::dma_alloc(pages, direction, true);
         arch::dma_alloc_share(paddr, size);
         (paddr, vaddr)
     }

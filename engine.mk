@@ -48,27 +48,6 @@ endif
 
 TEST_BUILD ?=
 
-DEBUG ?= 2
-
-# LOG_LEVEL_KERNEL controls LK_LOGLEVEL
-# when LOG_LEVEL_KERNEL = 1, dprintf INFO level is enabled
-# when LOG_LEVEL_KERNEL = 2, dprintf SPEW level is enabled
-LOG_LEVEL_KERNEL ?= $(DEBUG)
-
-# LOG_LEVEL_KERNEL_RUST controls LK_LOGLEVEL_RUST
-# when LOG_LEVEL_KERNEL_RUST = 0, Rust max log level is LevelFilter::Off
-# when LOG_LEVEL_KERNEL_RUST = 1, Rust max log level is LevelFilter::Error
-# when LOG_LEVEL_KERNEL_RUST = 2, Rust max log level is LogLevel::Warning
-# when LOG_LEVEL_KERNEL_RUST = 3, Rust max log level is LogLevel::Info
-# when LOG_LEVEL_KERNEL_RUST = 4, Rust max log level is LogLevel::Debug
-# when LOG_LEVEL_KERNEL_RUST = 5 or greater, the max log level is LogLevel::Trace
-LOG_LEVEL_KERNEL_RUST ?= $(LOG_LEVEL_KERNEL)
-
-# LOG_LEVEL_USER controls TLOG_LVL_DEFAULT
-# when LOG_LEVEL_USER = 2 TLOG_LVL_DEFAULT = 4 (info)
-# when LOG_LEVEL_USER = 3 TLOG_LVL_DEFAULT = 5 (debug)
-LOG_LEVEL_USER ?= $(DEBUG)
-
 BUILDDIR := $(BUILDROOT)/build-$(PROJECT)
 OUTBIN := $(BUILDDIR)/lk.bin
 OUTELF := $(BUILDDIR)/lk.elf
@@ -120,11 +99,19 @@ GLOBAL_HOST_RUSTFLAGS := -L "$(RUST_HOST_LIBDIR)" -L dependency=$(TRUSTY_HOST_LI
 # Rust flags, based on the flags used in AOSP
 GLOBAL_SHARED_RUSTFLAGS := -C codegen-units=1 -C debuginfo=2 -C opt-level=3 -C relocation-model=pic
 GLOBAL_SHARED_RUSTFLAGS += -C overflow-checks=on
+# Required to reliably get backtraces with Rust in the call stack
+GLOBAL_SHARED_RUSTFLAGS += -C force-frame-pointers=y
 # Use v0 mangling to distinguish from C++ symbols
 GLOBAL_SHARED_RUSTFLAGS += -C symbol-mangling-version=v0
 GLOBAL_SHARED_RUSTFLAGS += -C panic=abort -Z link-native-libraries=no
 GLOBAL_SHARED_RUSTFLAGS += -Z panic_abort_tests
 GLOBAL_SHARED_RUSTFLAGS += --deny warnings
+
+# Explicitly enable debug asserts based on debug level.
+# This matches how C does it in lib/libc/include_common/assert.h.
+ifeq ($(shell expr $(DEBUG) \> 1),1)
+GLOBAL_SHARED_RUSTFLAGS += -C debug-assertions
+endif
 
 # Architecture specific compile flags
 ARCH_COMPILEFLAGS :=
@@ -206,6 +193,38 @@ $(error couldn't find target or target doesn't define platform)
 endif
 include platform/$(PLATFORM)/rules.mk
 
+# set a default if it hasn't already been set by the project file
+DEBUG ?= 2
+
+# set default log levels if they haven't already been set by the project file
+# LOG_LEVEL_KERNEL controls LK_LOGLEVEL
+# when LOG_LEVEL_KERNEL = 1, dprintf INFO level is enabled
+# when LOG_LEVEL_KERNEL = 2, dprintf SPEW level is enabled
+LOG_LEVEL_KERNEL ?= $(DEBUG)
+
+# LOG_LEVEL_KERNEL_RUST controls LK_LOGLEVEL_RUST
+# when LOG_LEVEL_KERNEL_RUST = 0, Rust max log level is LevelFilter::Off
+# when LOG_LEVEL_KERNEL_RUST = 1, Rust max log level is LevelFilter::Error
+# when LOG_LEVEL_KERNEL_RUST = 2, Rust max log level is LogLevel::Warning
+# when LOG_LEVEL_KERNEL_RUST = 3, Rust max log level is LogLevel::Info
+# when LOG_LEVEL_KERNEL_RUST = 4, Rust max log level is LogLevel::Debug
+# when LOG_LEVEL_KERNEL_RUST = 5 or greater, the max log level is LogLevel::Trace
+LOG_LEVEL_KERNEL_RUST ?= $(LOG_LEVEL_KERNEL)
+
+# LOG_LEVEL_USER controls TLOG_LVL_DEFAULT
+# when LOG_LEVEL_USER = 2 TLOG_LVL_DEFAULT = 4 (info)
+# when LOG_LEVEL_USER = 3 TLOG_LVL_DEFAULT = 5 (debug)
+LOG_LEVEL_USER ?= $(DEBUG)
+
+# LOG_LEVEL_USER_RUST controls the maximum log level for Rust User TAs
+# when LOG_LEVEL_USER_RUST = 0, Rust max log level is LevelFilter::Off
+# when LOG_LEVEL_USER_RUST = 1, Rust max log level is LevelFilter::Error
+# when LOG_LEVEL_USER_RUST = 2, Rust max log level is LogLevel::Warning
+# when LOG_LEVEL_USER_RUST = 3, Rust max log level is LogLevel::Info
+# when LOG_LEVEL_USER_RUST = 4, Rust max log level is LogLevel::Debug
+# when LOG_LEVEL_USER_RUST = 5, Rust max log level is LogLevel::Trace
+LOG_LEVEL_USER_RUST ?= $(LOG_LEVEL_USER)
+
 # use linker garbage collection, if requested
 ifeq ($(WITH_LINKER_GC),1)
 GLOBAL_SHARED_COMPILEFLAGS += -ffunction-sections -fdata-sections
@@ -238,10 +257,10 @@ GLOBAL_SHARED_COMPILEFLAGS += -U__linux__
 # clang selects this by default, but rustc currently needs it to be selected
 # manually.
 ifeq (true,$(call TOBOOL,$(KERNEL_CFI_ENABLED)))
-GLOBAL_USER_RUSTFLAGS += -C lto=thin
 GLOBAL_KERNEL_RUSTFLAGS += -C linker-plugin-lto -Zsplit-lto-unit
+GLOBAL_KERNEL_RUSTFLAGS += -Zsanitizer=cfi
 else
-GLOBAL_SHARED_RUSTFLAGS += -C lto=thin
+GLOBAL_KERNEL_RUSTFLAGS += -C lto=thin
 endif
 
 # Decide on the branch protection scheme.

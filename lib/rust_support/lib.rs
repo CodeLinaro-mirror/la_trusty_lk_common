@@ -33,9 +33,9 @@
 // raw_ref_op is stable as of Rust 1.82
 #![cfg_attr(not(version("1.82")), feature(raw_ref_op))]
 #![feature(box_as_ptr)]
+#![feature(cfi_encoding, extern_types)]
 
-use alloc::format;
-use core::ffi::CStr;
+use core::fmt::Write;
 use core::panic::PanicInfo;
 
 mod sys {
@@ -46,9 +46,12 @@ mod sys {
     #![allow(unsafe_op_in_unsafe_fn)]
     #![allow(clippy::missing_safety_doc)]
     use num_derive::FromPrimitive;
+    use peer_id::{trusty_peer_id, uuid, uuid as uuid_t};
+
     include!(env!("BINDGEN_INC_FILE"));
 }
 
+pub mod arch;
 pub mod err;
 pub mod event;
 pub mod handle;
@@ -63,7 +66,6 @@ pub mod mmu;
 pub mod spinlock;
 pub mod sync;
 pub mod thread;
-pub mod uuid;
 pub mod vmm;
 
 pub use sys::list_node;
@@ -71,9 +73,9 @@ pub use sys::lk_obj_ref_init;
 pub use sys::obj_ref;
 pub use sys::paddr_t;
 pub use sys::status_t;
-pub use sys::uuid_t;
 pub use sys::vaddr_t;
 pub use sys::Error;
+pub use sys::SMP_MAX_CPUS;
 
 // NOTE: `INFINITE_TIME` is defined in `lk/types.h` as `UINT32_MAX`,
 // which in turn is defined as `UINT_MAX`, which is not recognized
@@ -83,9 +85,8 @@ pub const INFINITE_TIME: u32 = u32::MAX;
 
 #[panic_handler]
 fn handle_panic(info: &PanicInfo) -> ! {
-    let panic_message = format!("{info}\0");
-    let panic_message_c = CStr::from_bytes_with_nul(panic_message.as_bytes())
-        .expect("Unexpected null byte in panic message");
-    // SAFETY: Calling C function with string pointers that outlive the call
-    unsafe { sys::_panic(c"Rust in Trusty kernel %s\n".as_ptr(), panic_message_c.as_ptr()) }
+    let mut writer = log::TrustyKernelWriter;
+    write!(writer, "Rust in Trusty kernel: {}", info.message()).ok();
+    // SAFETY: Calling _panic with null is safe
+    unsafe { sys::_panic(core::ptr::null()) }
 }

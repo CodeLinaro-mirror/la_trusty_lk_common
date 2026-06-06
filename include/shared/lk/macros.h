@@ -23,6 +23,7 @@
 #ifndef __LK_MACROS_H
 #define __LK_MACROS_H
 
+#include <lk/compiler.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -59,6 +60,20 @@ static inline uintptr_t align(uintptr_t ptr, size_t alignment) {
         __t = (type *)0;\
     __t;\
 })
+
+/**
+ * define shrinkarrayptr - Convert a pointer to an array of size N into a
+ * pointer to an array of size @new_count, where @new_count <= N. Takes the
+ * first @new_count elements of the array.
+ * @ptr:       Pointer to the array to shrink.
+ * @new_count: The new size of the array. Must be less than or equal to the
+ *             original size of the array.
+ */
+#define shrinkarrayptr(ptr, new_count)                                \
+    ({                                                                \
+        STATIC_ASSERT(countof(*ptr) >= new_count, "array too small"); \
+        (__typeof__ (**ptr)(*)[new_count]) ptr;                       \
+    })
 
 #endif
 
