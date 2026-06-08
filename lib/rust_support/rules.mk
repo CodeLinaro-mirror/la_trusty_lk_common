@@ -99,6 +99,7 @@ MODULE_BINDGEN_ALLOW_FUNCTIONS := \
 	thread_join \
 	thread_resume \
 	thread_sleep_ns \
+	thread_yield \
 	unmask_interrupt \
 	vaddr_to_paddr \
 	vmm_alloc \
