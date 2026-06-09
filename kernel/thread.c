@@ -208,6 +208,21 @@ static void* revert_shadow_stack_base(uint8_t *base, size_t size) {
    return base - adjustment;
 }
 
+#if KERNEL_SCS_ENABLED
+/**
+ * thread_free_shadow_stack() - free the shadow stack of a thread
+ * @t: thread to free the shadow stack of
+ */
+static void thread_free_shadow_stack(thread_t* t) {
+    /* each thread has a shadow stack when the mitigation is enabled */
+    DEBUG_ASSERT(t->shadow_stack);
+    /* get back the pointer returned by vmm_alloc by undoing adjustment */
+    t->shadow_stack =
+            revert_shadow_stack_base(t->shadow_stack, t->shadow_stack_size);
+    vmm_free_region(vmm_get_kernel_aspace(), (vaddr_t)t->shadow_stack);
+}
+#endif
+
 /**
  * @brief  Create a new thread
  *
@@ -297,7 +312,7 @@ thread_t *thread_create_etc(thread_t *t, const char *name, thread_start_routine 
                     0, ARCH_MMU_FLAG_PERM_NO_EXECUTE);
     if (ret) {
         if (flags & THREAD_FLAG_FREE_STACK)
-            free(t->stack);
+            vmm_free_region(vmm_get_kernel_aspace(), (vaddr_t)t->stack);
         if (flags & THREAD_FLAG_FREE_STRUCT)
             free(t);
         return NULL;
@@ -323,11 +338,11 @@ thread_t *thread_create_etc(thread_t *t, const char *name, thread_start_routine 
     if (ret != NO_ERROR) {
 #if KERNEL_SCS_ENABLED
         if (flags & THREAD_FLAG_FREE_SHADOW_STACK) {
-            free(t->shadow_stack);
+            thread_free_shadow_stack(t);
         }
 #endif
         if (flags & THREAD_FLAG_FREE_STACK) {
-            free(t->stack);
+            vmm_free_region(vmm_get_kernel_aspace(), (vaddr_t)t->stack);
         }
         if (flags & THREAD_FLAG_FREE_STRUCT) {
             free(t);
@@ -535,12 +550,7 @@ static void thread_free(thread_t *t)
 
 #if KERNEL_SCS_ENABLED
     if (t->flags & THREAD_FLAG_FREE_SHADOW_STACK) {
-        /* each thread has a shadow stack when the mitigation is enabled */
-        DEBUG_ASSERT(t->shadow_stack);
-        /* get back the pointer returned by vmm_alloc by undoing adjustment */
-        t->shadow_stack = revert_shadow_stack_base(t->shadow_stack,
-                                                   t->shadow_stack_size);
-        vmm_free_region(vmm_get_kernel_aspace(), (vaddr_t)t->shadow_stack);
+        thread_free_shadow_stack(t);
     }
 #endif
 
