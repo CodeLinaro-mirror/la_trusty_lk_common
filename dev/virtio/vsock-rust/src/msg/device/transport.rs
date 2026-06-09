@@ -67,7 +67,7 @@ impl DeviceTransport for FFAMsgTransport {
         [vq.desc_table, vq.avail_ring, vq.used_ring]
     }
 
-    fn notify(&mut self, _queue: u16) {
+    fn notify(&self, _queue: u16) {
         // nop for now
     }
 }

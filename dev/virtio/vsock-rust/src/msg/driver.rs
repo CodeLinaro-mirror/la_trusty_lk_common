@@ -30,7 +30,7 @@ use crate::sys::{
 };
 #[cfg(feature = "virtio_msg_min_spec_version_dev2")]
 use crate::sys::{VIRTIO_MSG_FFA_BUS_VERSION_1_0, VIRTIO_MSG_REVISION_1};
-use crate::vsock::{vsock_init, TransportKind};
+use crate::vsock::{vsock_init, MutexFactory, TransportKind};
 use alloc::vec::Vec;
 use arm_ffa::{
     msg_send_direct_req2, partition_info_get_count, partition_info_get_desc, FFAInitState,
@@ -338,7 +338,7 @@ fn driver_init() -> Result<()> {
         // create a FFAMsgTransport for each vsock device
         let transport = FFAMsgTransport::new(dev_id);
         // Use page sized buffers for the rx virtqueue
-        let driver: VirtIOSocket<MsgHal, FFAMsgTransport, { PAGE_SIZE as usize }> =
+        let driver: VirtIOSocket<MsgHal, FFAMsgTransport, MutexFactory, { PAGE_SIZE as usize }> =
             VirtIOSocket::new(transport).map_err(|e| {
                 error!("could not create VirtIOSocket {e:?}");
                 LkError::ERR_GENERIC

@@ -70,6 +70,7 @@ use rust_support::ipc::IPC_CONNECT_WAIT_FOR_PORT;
 use rust_support::ipc::IPC_PORT_ALLOW_TA_CONNECT;
 use rust_support::ipc::IPC_PORT_PATH_MAX;
 use rust_support::sync::Mutex;
+use rust_support::sync::MutexGuard;
 use rust_support::thread;
 use rust_support::thread::sleep;
 use rust_support::thread::Builder;
@@ -89,6 +90,8 @@ use virtio_drivers_and_devices::transport::SomeTransport;
 use virtio_drivers_and_devices::transport::Transport;
 use virtio_drivers_and_devices::Error as VirtioError;
 use virtio_drivers_and_devices::Hal;
+use virtio_drivers_and_devices::Lock;
+use virtio_drivers_and_devices::LockFactory;
 use virtio_drivers_and_devices::PAGE_SIZE;
 
 use rust_support::handle::HandleRef;
@@ -455,7 +458,7 @@ where
 {
     connections: Mutex<Vec<Arc<VsockConnection>>>,
     handle_set: HandleSet<c_void>,
-    connection_manager: Mutex<M>,
+    connection_manager: M,
     vsock_drop: Arc<Event>,
     rx_event: Arc<VsockRxEvent>,
 }
@@ -472,7 +475,7 @@ where
         Self {
             connections: Mutex::new(Vec::new()),
             handle_set: HandleSet::new(),
-            connection_manager: Mutex::new(manager),
+            connection_manager: manager,
             vsock_drop: Arc::new(Event::new(false, EVENT_FLAG_AUTOUNSIGNAL)),
             rx_event: Arc::new(rx_event),
         }
@@ -546,12 +549,8 @@ where
 
         let mut buffer = [0; IPC_PORT_PATH_MAX as usize];
         assert!(length < buffer.len());
-        let mut data_len = self
-            .connection_manager
-            .lock()
-            .deref_mut()
-            .recv(source, destination.port, &mut buffer)
-            .unwrap();
+        let mut data_len =
+            self.connection_manager.recv(source, destination.port, &mut buffer).unwrap();
         assert!(data_len == length);
         // allow manual connect from nc in line mode
         if buffer[data_len - 1] == b'\n' as _ {
@@ -632,7 +631,6 @@ where
 
         // Pick a random unused 32-bit source port; the probability
         // of collision should be pretty low if we pick randomly.
-        let mut cm = self.connection_manager.lock();
         let mut src_port;
         loop {
             let mut src_port_bytes = [0; 4];
@@ -644,7 +642,7 @@ where
                 continue;
             }
 
-            match cm.connect(port.addr, src_port) {
+            match self.connection_manager.connect(port.addr, src_port) {
                 Ok(()) => break,
                 Err(VirtioError::SocketDeviceError(SocketError::ConnectionExists)) => continue,
                 Err(e) => return Err(Error::Virtio(e)),
@@ -670,7 +668,7 @@ where
         };
         if ret < 0 {
             error!("failed to accept connection on {:?}: {ret} ", port.name);
-            let _ = cm.force_close(c.metadata.peer, c.metadata.local_port);
+            let _ = self.connection_manager.force_close(c.metadata.peer, c.metadata.local_port);
             LkError::from_lk(ret)?;
         }
 
@@ -682,7 +680,7 @@ where
         if !port.allowed_uuids.is_empty() && !port.allowed_uuids.contains(&peer_uuid) {
             error!("client {:?} not allowed on {:?}: {ret} ", peer_uuid, port.name);
             state.href.handle_close();
-            let _ = cm.force_close(c.metadata.peer, c.metadata.local_port);
+            let _ = self.connection_manager.force_close(c.metadata.peer, c.metadata.local_port);
             return Err(LkError::ERR_NOT_ALLOWED.into());
         }
 
@@ -785,8 +783,6 @@ where
         // we only drain the number of bytes that correspond to a single vsock event.
         state.rx_pending = self
             .connection_manager
-            .lock()
-            .deref_mut()
             .recv(source, destination.port, &mut state.rx_buffer[..length])
             .unwrap();
 
@@ -798,17 +794,13 @@ where
 
         state.tipc_try_send()?;
 
-        self.connection_manager
-            .lock()
-            .deref_mut()
-            .update_credit(metadata.peer, metadata.local_port)
-            .unwrap();
+        self.connection_manager.update_credit(metadata.peer, metadata.local_port).unwrap();
 
         Ok(())
     }
 
     fn vsock_send_reset(&self, peer: VsockAddr, local_port: u32) {
-        let _ = self.connection_manager.lock().deref_mut().force_close(peer, local_port);
+        let _ = self.connection_manager.force_close(peer, local_port);
     }
 
     fn print_stats(&self) {
@@ -818,6 +810,33 @@ where
             connection.print_stats();
         }
     }
+}
+
+#[repr(transparent)]
+pub(crate) struct MutexWrapper<T>(Mutex<T>);
+
+impl<T: Send> Lock<T> for MutexWrapper<T> {
+    type Guard<'a>
+        = MutexGuard<'a, T>
+    where
+        T: 'a;
+
+    fn new(data: T) -> Self {
+        Self(Mutex::new(data))
+    }
+
+    fn lock<'a>(&'a self) -> Self::Guard<'a> {
+        self.0.lock()
+    }
+}
+
+pub(crate) struct MutexFactory;
+
+impl LockFactory for MutexFactory {
+    type Lock<T>
+        = MutexWrapper<T>
+    where
+        T: Send;
 }
 
 /// # Safety
@@ -845,25 +864,24 @@ where
 unsafe extern "C" fn vsock_pci_interrupt(
     arg: *mut core::ffi::c_void,
 ) -> rust_support::interrupt::handler_return {
-    let device_raw = arg as *const VsockDevice<VsockConnectionManager<PciHal, SomeTransport>>;
+    let device_raw =
+        arg as *const VsockDevice<VsockConnectionManager<PciHal, SomeTransport, MutexFactory>>;
 
     // SAFETY:
     // - `device` satisfy pointer to reference conversion requirements
     //   per the function preconditions.
     let device = unsafe { device_raw.as_ref().expect("non-null pointer") };
 
-    let manager = device.connection_manager.data_ptr();
-
     // SAFETY:
-    // - `manager` is a valid reference because it was obtained from `device` which is
-    //    guaranteed valid by the function preconditions.
-    // - `manager` points to an initialized VsockManager impl which is ready to acknowledge
-    //    underlying PCI transport per the function preconditions.
+    // - `device.connection_manager` is a valid reference because it was obtained from `device`
+    //    which is guaranteed valid by the function preconditions.
+    // - `device.connection_manager` points to an initialized VsockManager impl which is ready
+    //    to acknowledge underlying PCI transport per the function preconditions.
     // - **Concurrency**: Safe because `ack_interrupt` performs an MMIO operation
     //   (read-to-clear) on the ISR register. It does not modify Rust-managed memory,
     //   and the driver guarantees it does not access these specific hardware bits
     //   from the rx/tx threads.
-    let res = unsafe { VsockConnectionManager::ack_interrupt(manager) };
+    let res = unsafe { VsockConnectionManager::ack_interrupt(&device.connection_manager) };
     match res {
         InterruptStatus::QUEUE_INTERRUPT => {
             device.rx_event.signal(VsockRxEvent::QUEUE_EVENT);
@@ -900,20 +918,14 @@ where
     debug!("starting vsock_rx_loop");
 
     // Accept connections on port zero and each name port in the port map
-    {
-        let mut connection_manager_guard = device.connection_manager.lock();
-        let connection_manager = connection_manager_guard.deref_mut();
-
-        for entry in PORT_MAP {
-            connection_manager.listen(entry.port);
-        }
+    for entry in PORT_MAP {
+        device.connection_manager.listen(entry.port);
     }
 
     loop {
         // TODO: handle case where poll returns SocketError::OutputBufferTooShort
-        let event = pending
-            .pop_front()
-            .or_else(|| device.connection_manager.lock().deref_mut().poll().expect("poll failed"));
+        let event =
+            pending.pop_front().or_else(|| device.connection_manager.poll().expect("poll failed"));
 
         if event.is_none() {
             if terminate {
@@ -959,7 +971,8 @@ where
             continue;
         }
 
-        let VsockEvent { source, destination, event_type, buffer_status } = event.unwrap();
+        let VsockEvent { source, destination, event_type, buffer_status, new_connection } =
+            event.unwrap();
 
         match event_type {
             VsockEventType::ConnectionRequest => {
@@ -1034,6 +1047,7 @@ where
                                     destination,
                                     event_type,
                                     buffer_status,
+                                    new_connection,
                                 });
                                 // NOTE: on one hand, we want to wait for the tipc connection to become ready
                                 // or unblocked. on the other, we want to pick up incoming events as soon as we
@@ -1175,11 +1189,8 @@ where
                 // first message to signal a successful connection to the client.
                 if get_port_name(metadata.local_port) == Some(c"") {
                     let buffer = [0u8];
-                    let res = device.connection_manager.lock().send(
-                        metadata.peer,
-                        metadata.local_port,
-                        &buffer,
-                    );
+                    let res =
+                        device.connection_manager.send(metadata.peer, metadata.local_port, &buffer);
                     if res.is_err() {
                         warn!("failed to send connected status message");
                     }
@@ -1214,7 +1225,7 @@ where
                         state.tx_count += 1;
                         state.tx_since_rx += 1;
                         state.rx_since_tx = 0;
-                        match device.connection_manager.lock().send(
+                        match device.connection_manager.send(
                             metadata.peer,
                             metadata.local_port,
                             &tx_buffer[..msg_info.len],
@@ -1270,8 +1281,7 @@ where
                     metadata.peer,
                     metadata.local_port
                 );
-                let res =
-                    device.connection_manager.lock().shutdown(metadata.peer, metadata.local_port);
+                let res = device.connection_manager.shutdown(metadata.peer, metadata.local_port);
                 if let Err(e) = res {
                     warn!("failed to send shutdown command, connection removed? {e}");
                 } else {
@@ -1314,11 +1324,12 @@ impl<M: VsockManager> Drop for VsockDevice<M> {
 }
 
 pub(crate) fn vsock_init<T: Transport + 'static + Send, H: Hal + 'static>(
-    driver: VirtIOSocket<H, T, 4096>,
+    driver: VirtIOSocket<H, T, MutexFactory, 4096>,
     transport_kind: TransportKind,
     _irq_vector: Option<u32>, /* only used on aarch64 and x86_64 */
 ) -> Result<(), Error> {
-    let manager = VsockConnectionManager::new_with_capacity(driver, 4096);
+    let manager =
+        VsockConnectionManager::<_, _, MutexFactory, 4096>::new_with_capacity(driver, 4096);
     let device_for_rx = Arc::new(VsockDevice::new(manager));
     let device_for_tx = device_for_rx.clone();
 

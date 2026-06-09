@@ -54,6 +54,7 @@ use rust_support::Error as LkError;
 
 use crate::err::Error;
 use crate::vsock::vsock_init;
+use crate::vsock::MutexFactory;
 use crate::vsock::TransportKind;
 use hal::PciHal;
 
@@ -127,7 +128,7 @@ impl PciHal {
                     )?)
                 };
 
-                let driver: VirtIOSocket<PciHal, SomeTransport, 4096> =
+                let driver: VirtIOSocket<PciHal, SomeTransport, MutexFactory, 4096> =
                     VirtIOSocket::new(transport)?;
                 vsock_init(driver, TransportKind::DriverPCI, vector)?;
             }
