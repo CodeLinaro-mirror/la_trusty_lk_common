@@ -179,6 +179,10 @@ _start:
 
     /* Invalidate TLB */
     tlbi    vmalle1is
+#ifdef ERRATA_WORKAROUND_CVE_2025_10263
+    dsb ish
+    tlbi    vmalle1is
+#endif
     isb
     dsb     sy
 
@@ -361,6 +365,10 @@ _start:
 
     /* Invalidate TLB and sync (needed for at least WXN) */
     tlbi    vmalle1
+#ifdef ERRATA_WORKAROUND_CVE_2025_10263
+    dsb ish
+    tlbi    vmalle1
+#endif
     dsb     sy
     isb
 
