@@ -1227,9 +1227,20 @@ where
                     });
             }
             VsockEventType::Disconnected { reason } => {
-                debug!("disconnected from peer. reason: {reason:?}");
+                // VsockEventType::Disconnected can correspond to either VIRTIO_VSOCK_OP_SHUTDOWN or
+                // VIRTIO_VSOCK_OP_RST. A clean disconnect is normally achieved by sending a
+                // shutdown followed by a reset response from the peer. If no reset is received
+                // within an implementation-specified amount of time, a reset packet is sent to
+                // forcibly disconnect the socket. This means that this branch may be executed twice
+                // per connection (once for the shutdown and the second time if a reset is received)
+                debug!("received disconnect packet from peer. reason: {reason:?}");
 
-                // TODO: needed to make simplified poll work like version used in tip-of-tree
+                let available_bytes = device
+                    .connection_manager
+                    .recv_buffer_available_bytes(source, destination.port)
+                    .unwrap_or_default();
+                assert_eq!(available_bytes, 0);
+
                 let lp = destination.port;
                 let _ =
                     vsock_connection_lookup_peer(&device.connections, source, lp, |connection| {
