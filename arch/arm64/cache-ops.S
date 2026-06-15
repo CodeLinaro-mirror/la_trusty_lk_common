@@ -25,6 +25,29 @@
 #include <arch/ops.h>
 #include <arch/defines.h>
 
+#ifdef ERRATA_WORKAROUND_TWICE_CMO
+/*
+ * This errata impacts any data cache clean and invalidation operation by
+ * Virtual Address that can generate a combined CopyBack + CMO, such that
+ * SW running on CPU requires a synchronization with non-IO coherent devices.
+ *
+ * The impacted ARM CMOs are:
+ *   DC CVAC: Clean by VA to Point of Coherency (PoC)
+ *   DC CVAU: Clean by VA to Point of Unification (PoU)
+ *   DC CIVAC: Clean and Invalidate by VA to PoC
+ *
+ * The below CMOs, depending on how DSU and Interconnect handle them, maybe
+ * impacted:
+ *   DC CVAP: Clean by VA to Point of Persistence (PoP)
+ *   DC CVADP: Clean by VA to Point of Deep Persistence (PoDP)
+ *   DC CIVADP: Clean and Invalidate by VA to PoDP
+ *
+ * The suggested workaround is to simply issue the CMO a second time.
+ *
+ * Note: the implemented workaround applies to IC IVAU also, as a precaution.
+ */
+#endif
+
 .text
 
 .macro cache_range_op, cache op
@@ -32,6 +55,9 @@
     bic     x3, x0, #(CACHE_LINE-1)     // align the start with a cache line
 .Lcache_range_op_loop\@:
     \cache  \op, x3
+#ifdef ERRATA_ARM64_WORKAROUND_TWICE_CMO
+    \cache  \op, x3
+#endif
     add     x3, x3, #CACHE_LINE
     cmp     x3, x2
     blo     .Lcache_range_op_loop\@
