@@ -339,7 +339,8 @@ static pte_t *arm64_mmu_get_page_table(vaddr_t index, uint page_size_shift, pte_
     void *vaddr;
     int ret;
 
-    pte = page_table[index];
+    pte = READ_ONCE(page_table[index]);
+
     switch (pte & MMU_PTE_DESCRIPTOR_MASK) {
         case MMU_PTE_DESCRIPTOR_INVALID:
             ret = alloc_page_table(&paddr, page_size_shift);
@@ -355,7 +356,8 @@ static pte_t *arm64_mmu_get_page_table(vaddr_t index, uint page_size_shift, pte_
             __asm__ volatile("dmb ishst" ::: "memory");
 
             pte = paddr | MMU_PTE_L012_DESCRIPTOR_TABLE;
-            page_table[index] = pte;
+            WRITE_ONCE(page_table[index], pte);
+
             LTRACEF("pte %p[0x%lx] = 0x%" PRIx64 "\n", page_table, index, pte);
             return vaddr;
 
@@ -391,19 +393,18 @@ static bool page_table_is_clear(pte_t *page_table, uint page_size_shift)
     return true;
 }
 
-static void arm64_mmu_unmap_pt(vaddr_t vaddr, vaddr_t vaddr_rel,
-                               size_t size,
-                               uint index_shift, uint page_size_shift,
-                               pte_t *page_table, uint asid)
+static void arm64_mmu_unmap_pt_nosync(vaddr_t vaddr, vaddr_t vaddr_rel,
+                                      size_t size,
+                                      uint index_shift, uint page_size_shift,
+                                      pte_t *page_table, uint asid,
+                                      bool *sync_pending)
 {
-    pte_t *next_page_table;
     vaddr_t index;
     size_t chunk_size;
     vaddr_t vaddr_rem;
     vaddr_t block_size;
     vaddr_t block_mask;
     pte_t pte;
-    paddr_t page_table_paddr;
 
     LTRACEF("vaddr 0x%lx, vaddr_rel 0x%lx, size 0x%lx, index shift %d, page_size_shift %d, page_table %p\n",
             vaddr, vaddr_rel, size, index_shift, page_size_shift, page_table);
@@ -415,32 +416,52 @@ static void arm64_mmu_unmap_pt(vaddr_t vaddr, vaddr_t vaddr_rel,
         chunk_size = MIN(size, block_size - vaddr_rem);
         index = vaddr_rel >> index_shift;
 
-        pte = page_table[index];
+        pte = READ_ONCE(page_table[index]);
 
         if (index_shift > page_size_shift &&
-                (pte & MMU_PTE_DESCRIPTOR_MASK) == MMU_PTE_L012_DESCRIPTOR_TABLE) {
-            page_table_paddr = pte & MMU_PTE_OUTPUT_ADDR_MASK;
-            next_page_table = paddr_to_kvaddr(page_table_paddr);
-            arm64_mmu_unmap_pt(vaddr, vaddr_rem, chunk_size,
-                               index_shift - (page_size_shift - 3),
-                               page_size_shift,
-                               next_page_table, asid);
+            (pte & MMU_PTE_DESCRIPTOR_MASK) == MMU_PTE_L012_DESCRIPTOR_TABLE) {
+            paddr_t page_table_paddr = pte & MMU_PTE_OUTPUT_ADDR_MASK;
+            pte_t *next_page_table = paddr_to_kvaddr(page_table_paddr);
+
+            arm64_mmu_unmap_pt_nosync(vaddr, vaddr_rem, chunk_size,
+                                      index_shift - (page_size_shift - 3),
+                                      page_size_shift,
+                                      next_page_table, asid, sync_pending);
+
             if (chunk_size == block_size ||
                     page_table_is_clear(next_page_table, page_size_shift)) {
                 LTRACEF("pte %p[0x%lx] = 0 (was page table)\n", page_table, index);
-                page_table[index] = MMU_PTE_DESCRIPTOR_INVALID;
-                __asm__ volatile("dmb ishst" ::: "memory");
+
+                WRITE_ONCE(page_table[index], MMU_PTE_DESCRIPTOR_INVALID);
+                DSB_OP(ishst);
+
+                if (asid == MMU_ARM64_GLOBAL_ASID)
+                    ARM64_TLBI(vaae1is, vaddr >> 12);
+                else
+                    ARM64_TLBI(vae1is, vaddr >> 12 | (vaddr_t)asid << 48);
+
+                /* TLBI must complete before free_page_table(), memory reuse. */
+                DSB_OP(ish);
+                ISB;
+
+                *sync_pending = false;
+
                 free_page_table(next_page_table, page_table_paddr, page_size_shift);
             }
         } else if (pte) {
             LTRACEF("pte %p[0x%lx] = 0\n", page_table, index);
-            page_table[index] = MMU_PTE_DESCRIPTOR_INVALID;
-            CF;
+
+            WRITE_ONCE(page_table[index], MMU_PTE_DESCRIPTOR_INVALID);
+            DSB_OP(ishst);
+
             if (asid == MMU_ARM64_GLOBAL_ASID)
                 ARM64_TLBI(vaae1is, vaddr >> 12);
             else
                 ARM64_TLBI(vae1is, vaddr >> 12 | (vaddr_t)asid << 48);
-            ISB;
+
+            /* DSB(ish) and ISB are now needed & supplied by the caller. */
+            *sync_pending = true;
+
         } else {
             LTRACEF("pte %p[0x%lx] already clear\n", page_table, index);
         }
@@ -454,14 +475,30 @@ static void arm64_mmu_unmap_pt(vaddr_t vaddr, vaddr_t vaddr_rel,
     }
 }
 
-static int arm64_mmu_map_pt(vaddr_t vaddr_in, vaddr_t vaddr_rel_in,
-                            paddr_t paddr_in,
-                            size_t size_in, pte_t attrs,
-                            uint index_shift, uint page_size_shift,
-                            pte_t *page_table, uint asid, bool replace)
+static void arm64_mmu_unmap_pt(vaddr_t vaddr, vaddr_t vaddr_rel,
+                               size_t size,
+                               uint index_shift, uint page_size_shift,
+                               pte_t *page_table, uint asid) {
+    bool need_sync = false;
+
+    arm64_mmu_unmap_pt_nosync(vaddr, vaddr_rel, size,
+                              index_shift, page_size_shift,
+                              page_table, asid, &need_sync);
+    if (need_sync) {
+        /* Ensure any TLBI is complete & any speculative execution is flushed.
+         * These also provide a compiler-fence to prevent compiler re-ordering.
+         */
+        DSB_OP(ish); ISB;
+    }
+}
+
+static int arm64_mmu_map_pt_nosync(vaddr_t vaddr_in, vaddr_t vaddr_rel_in,
+                                   paddr_t paddr_in,
+                                   size_t size_in, pte_t attrs,
+                                   uint index_shift, uint page_size_shift,
+                                   pte_t *page_table, uint asid, bool replace)
 {
     int ret;
-    pte_t *next_page_table;
     vaddr_t index;
     vaddr_t vaddr = vaddr_in;
     vaddr_t vaddr_rel = vaddr_rel_in;
@@ -492,19 +529,20 @@ static int arm64_mmu_map_pt(vaddr_t vaddr_in, vaddr_t vaddr_rel_in,
         if (((vaddr_rel | paddr) & block_mask) ||
                 (chunk_size != block_size) ||
                 (index_shift > MMU_PTE_DESCRIPTOR_BLOCK_MAX_SHIFT)) {
-            next_page_table = arm64_mmu_get_page_table(index, page_size_shift,
-                              page_table);
+            pte_t *next_page_table = arm64_mmu_get_page_table(index,
+                                                page_size_shift, page_table);
             if (!next_page_table)
                 goto err;
 
-            ret = arm64_mmu_map_pt(vaddr, vaddr_rem, paddr, chunk_size, attrs,
-                                   index_shift - (page_size_shift - 3),
-                                   page_size_shift, next_page_table, asid,
-                                   replace);
+            ret = arm64_mmu_map_pt_nosync(vaddr, vaddr_rem, paddr, chunk_size,
+                                          attrs,
+                                          index_shift - (page_size_shift - 3),
+                                          page_size_shift, next_page_table,
+                                          asid, replace);
             if (ret)
                 goto err;
         } else {
-            pte = page_table[index];
+            pte = READ_ONCE(page_table[index]);
             if (!pte && replace) {
                 TRACEF("page table entry does not exist yet, index 0x%lx, 0x%" PRIx64 "\n",
                        index, pte);
@@ -523,15 +561,28 @@ static int arm64_mmu_map_pt(vaddr_t vaddr_in, vaddr_t vaddr_rel_in,
                 pte |= MMU_PTE_L3_DESCRIPTOR_PAGE;
 
             LTRACEF("pte %p[0x%lx] = 0x%" PRIx64 "\n", page_table, index, pte);
-            page_table[index] = pte;
+
+            /* Implement ARM recommended break-before-make logic. */
             if (replace) {
-                CF;
+                /* Replace with an invalid entry and ensure stored. */
+                WRITE_ONCE(page_table[index], MMU_PTE_DESCRIPTOR_INVALID);
+                DSB_OP(ishst);
+
+                /* Invalidate TLB entries. */
                 if (asid == MMU_ARM64_GLOBAL_ASID)
                     ARM64_TLBI(vaae1is, vaddr >> 12);
                 else
                     ARM64_TLBI(vae1is, vaddr >> 12 | (vaddr_t)asid << 48);
+
+                /* Ensure invalidation completes & flush speculative execution. */
+                DSB_OP(ish);
                 ISB;
             }
+
+            /* Write new page table entry. */
+            WRITE_ONCE(page_table[index], pte);
+
+            /* DSB(ishst) and ISB are now needed & supplied by the caller. */
         }
         size -= chunk_size;
         if (!size) {
@@ -548,8 +599,25 @@ static int arm64_mmu_map_pt(vaddr_t vaddr_in, vaddr_t vaddr_rel_in,
 err:
     arm64_mmu_unmap_pt(vaddr_in, vaddr_rel_in, size_in - size,
                        index_shift, page_size_shift, page_table, asid);
-    DSB;
     return ERR_GENERIC;
+}
+
+static int arm64_mmu_map_pt(vaddr_t vaddr_in, vaddr_t vaddr_rel_in,
+                                 paddr_t paddr_in,
+                                 size_t size_in, pte_t attrs,
+                                 uint index_shift, uint page_size_shift,
+                                 pte_t *page_table, uint asid, bool replace) {
+    int ret = arm64_mmu_map_pt_nosync(vaddr_in, vaddr_rel_in,
+                                      paddr_in, size_in, attrs,
+                                      index_shift, page_size_shift,
+                                      page_table, asid, replace);
+
+    /* Ensure any PTE writes complete & any speculative execution is flushed.
+     * These also provide a compiler-fence to prevent compiler re-ordering.
+     */
+    DSB_OP(ishst); ISB;
+
+    return ret;
 }
 
 #ifndef EARLY_MMU
@@ -558,7 +626,6 @@ int arm64_mmu_map(vaddr_t vaddr, paddr_t paddr, size_t size, pte_t attrs,
                   uint top_index_shift, uint page_size_shift,
                   pte_t *top_page_table, uint asid, bool replace)
 {
-    int ret;
     vaddr_t vaddr_rel = vaddr - vaddr_base;
     vaddr_t vaddr_rel_max = 1UL << top_size_shift;
 
@@ -576,11 +643,9 @@ int arm64_mmu_map(vaddr_t vaddr, paddr_t paddr, size_t size, pte_t attrs,
         return ERR_INVALID_ARGS;
     }
 
-    ret = arm64_mmu_map_pt(vaddr, vaddr_rel, paddr, size, attrs,
-                           top_index_shift, page_size_shift, top_page_table,
-                           asid, replace);
-    DSB;
-    return ret;
+    return arm64_mmu_map_pt(vaddr, vaddr_rel, paddr, size, attrs,
+                            top_index_shift, page_size_shift,
+                            top_page_table, asid, replace);
 }
 
 int arm64_mmu_unmap(vaddr_t vaddr, size_t size,
@@ -606,7 +671,6 @@ int arm64_mmu_unmap(vaddr_t vaddr, size_t size,
 
     arm64_mmu_unmap_pt(vaddr, vaddr_rel, size,
                        top_index_shift, page_size_shift, top_page_table, asid);
-    DSB;
     return 0;
 }
 
@@ -617,8 +681,8 @@ static void arm64_tlbflush_if_asid_changed(arch_aspace_t *aspace, asid_t asid)
         TRACEF("asid changed for aspace %p while mapping or unmapping memory, 0x%" PRIxASID " -> 0x%" PRIxASID ", flush all tlbs\n",
                aspace, asid, aspace->asid);
         ARM64_TLBI_NOADDR(vmalle1is);
+        DSB_OP(ish);
         ISB;
-        DSB;
     }
     THREAD_UNLOCK(state);
 }
@@ -824,8 +888,8 @@ void arch_mmu_context_switch(arch_aspace_t *aspace)
 
     if (flush_tlb) {
         ARM64_TLBI_NOADDR(vmalle1);
+        DSB_OP(ish);
         ISB;
-        DSB;
     }
 }
 #endif /* EARLY_MMU */
