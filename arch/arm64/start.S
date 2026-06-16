@@ -180,11 +180,11 @@ _start:
     /* Invalidate TLB */
     tlbi    vmalle1is
 #ifdef ERRATA_WORKAROUND_CVE_2025_10263
-    dsb ish
+    dsb     ish
     tlbi    vmalle1is
 #endif
-    isb
     dsb     sy
+    isb
 
     /* Initialize Memory Attribute Indirection Register */
     ldr     tmp, =MMU_MAIR_VAL
