@@ -440,6 +440,7 @@ static void arm64_mmu_unmap_pt(vaddr_t vaddr, vaddr_t vaddr_rel,
                 ARM64_TLBI(vaae1is, vaddr >> 12);
             else
                 ARM64_TLBI(vae1is, vaddr >> 12 | (vaddr_t)asid << 48);
+            ISB;
         } else {
             LTRACEF("pte %p[0x%lx] already clear\n", page_table, index);
         }
@@ -529,6 +530,7 @@ static int arm64_mmu_map_pt(vaddr_t vaddr_in, vaddr_t vaddr_rel_in,
                     ARM64_TLBI(vaae1is, vaddr >> 12);
                 else
                     ARM64_TLBI(vae1is, vaddr >> 12 | (vaddr_t)asid << 48);
+                ISB;
             }
         }
         size -= chunk_size;
@@ -615,6 +617,7 @@ static void arm64_tlbflush_if_asid_changed(arch_aspace_t *aspace, asid_t asid)
         TRACEF("asid changed for aspace %p while mapping or unmapping memory, 0x%" PRIxASID " -> 0x%" PRIxASID ", flush all tlbs\n",
                aspace, asid, aspace->asid);
         ARM64_TLBI_NOADDR(vmalle1is);
+        ISB;
         DSB;
     }
     THREAD_UNLOCK(state);
@@ -821,6 +824,7 @@ void arch_mmu_context_switch(arch_aspace_t *aspace)
 
     if (flush_tlb) {
         ARM64_TLBI_NOADDR(vmalle1);
+        ISB;
         DSB;
     }
 }

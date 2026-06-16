@@ -318,7 +318,6 @@ __BEGIN_CDECLS
     __asm__ volatile("tlbi " #op::); \
     __asm__ volatile("dsb ish");     \
     __asm__ volatile("tlbi " #op::); \
-    ISB; \
 })
 
 #define ARM64_TLBI(op, val) \
@@ -326,7 +325,6 @@ __BEGIN_CDECLS
     __asm__ volatile("tlbi " #op ", %0" :: "r" (val)); \
     __asm__ volatile("dsb ish");                       \
     __asm__ volatile("tlbi " #op ", %0" :: "r" (val)); \
-    ISB; \
 })
 
 #else /* ERRATA_WORKAROUND_CVE_2025_10263 */
@@ -334,13 +332,11 @@ __BEGIN_CDECLS
 #define ARM64_TLBI_NOADDR(op) \
 ({ \
     __asm__ volatile("tlbi " #op::); \
-    ISB; \
 })
 
 #define ARM64_TLBI(op, val) \
 ({ \
     __asm__ volatile("tlbi " #op ", %0" :: "r" (val)); \
-    ISB; \
 })
 
 #endif /* ERRATA_WORKAROUND_CVE_2025_10263 */
