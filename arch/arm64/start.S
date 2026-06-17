@@ -179,8 +179,12 @@ _start:
 
     /* Invalidate TLB */
     tlbi    vmalle1is
-    isb
+#ifdef ERRATA_WORKAROUND_CVE_2025_10263
+    dsb     ish
+    tlbi    vmalle1is
+#endif
     dsb     sy
+    isb
 
     /* Initialize Memory Attribute Indirection Register */
     ldr     tmp, =MMU_MAIR_VAL
@@ -361,6 +365,10 @@ _start:
 
     /* Invalidate TLB and sync (needed for at least WXN) */
     tlbi    vmalle1
+#ifdef ERRATA_WORKAROUND_CVE_2025_10263
+    dsb ish
+    tlbi    vmalle1
+#endif
     dsb     sy
     isb
 

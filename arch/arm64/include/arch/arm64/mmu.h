@@ -311,17 +311,35 @@ typedef uint64_t pte_t;
 
 __BEGIN_CDECLS
 
+#ifdef ERRATA_WORKAROUND_CVE_2025_10263
+
 #define ARM64_TLBI_NOADDR(op) \
 ({ \
     __asm__ volatile("tlbi " #op::); \
-    ISB; \
+    __asm__ volatile("dsb ish");     \
+    __asm__ volatile("tlbi " #op::); \
 })
 
 #define ARM64_TLBI(op, val) \
 ({ \
     __asm__ volatile("tlbi " #op ", %0" :: "r" (val)); \
-    ISB; \
+    __asm__ volatile("dsb ish");                       \
+    __asm__ volatile("tlbi " #op ", %0" :: "r" (val)); \
 })
+
+#else /* ERRATA_WORKAROUND_CVE_2025_10263 */
+
+#define ARM64_TLBI_NOADDR(op) \
+({ \
+    __asm__ volatile("tlbi " #op::); \
+})
+
+#define ARM64_TLBI(op, val) \
+({ \
+    __asm__ volatile("tlbi " #op ", %0" :: "r" (val)); \
+})
+
+#endif /* ERRATA_WORKAROUND_CVE_2025_10263 */
 
 #define MMU_ARM64_GLOBAL_ASID (~0U)
 int arm64_mmu_map(vaddr_t vaddr, paddr_t paddr, size_t size, pte_t attrs,
