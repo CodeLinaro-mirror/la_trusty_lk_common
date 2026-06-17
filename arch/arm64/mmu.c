@@ -435,6 +435,7 @@ static void arm64_mmu_unmap_pt_nosync(vaddr_t vaddr, vaddr_t vaddr_rel,
                 WRITE_ONCE(page_table[index], MMU_PTE_DESCRIPTOR_INVALID);
                 DSB_OP(ishst);
 
+                /* Invalidate all TLB lookup paths for the address. */
                 if (asid == MMU_ARM64_GLOBAL_ASID)
                     ARM64_TLBI(vaae1is, vaddr >> 12);
                 else
@@ -454,10 +455,11 @@ static void arm64_mmu_unmap_pt_nosync(vaddr_t vaddr, vaddr_t vaddr_rel,
             WRITE_ONCE(page_table[index], MMU_PTE_DESCRIPTOR_INVALID);
             DSB_OP(ishst);
 
+            /* Invalidate TLB leaf entries for the address. */
             if (asid == MMU_ARM64_GLOBAL_ASID)
-                ARM64_TLBI(vaae1is, vaddr >> 12);
+                ARM64_TLBI(vaale1is, vaddr >> 12);
             else
-                ARM64_TLBI(vae1is, vaddr >> 12 | (vaddr_t)asid << 48);
+                ARM64_TLBI(vale1is, vaddr >> 12 | (vaddr_t)asid << 48);
 
             /* DSB(ish) and ISB are now needed & supplied by the caller. */
             *sync_pending = true;
@@ -568,11 +570,11 @@ static int arm64_mmu_map_pt_nosync(vaddr_t vaddr_in, vaddr_t vaddr_rel_in,
                 WRITE_ONCE(page_table[index], MMU_PTE_DESCRIPTOR_INVALID);
                 DSB_OP(ishst);
 
-                /* Invalidate TLB entries. */
+                /* Invalidate TLB leaf entries. */
                 if (asid == MMU_ARM64_GLOBAL_ASID)
-                    ARM64_TLBI(vaae1is, vaddr >> 12);
+                    ARM64_TLBI(vaale1is, vaddr >> 12);
                 else
-                    ARM64_TLBI(vae1is, vaddr >> 12 | (vaddr_t)asid << 48);
+                    ARM64_TLBI(vale1is, vaddr >> 12 | (vaddr_t)asid << 48);
 
                 /* Ensure invalidation completes & flush speculative execution. */
                 DSB_OP(ish);
