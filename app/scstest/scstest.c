@@ -164,4 +164,14 @@ TEST(scstest, FEATURE_GATED_TEST_NAME(new_kernel_thread_has_custom_size)) {
 test_abort:;
 }
 
+TEST(scstest, FEATURE_GATED_TEST_NAME(new_kernel_thread_has_invalid_custom_size)) {
+    size_t expected_shadow_stack_size = 0;
+    thread_t* test_thread =
+            thread_create_etc(NULL, "scstest_thread", new_thread_func,
+                              &expected_shadow_stack_size, DEFAULT_PRIORITY,
+                              NULL, DEFAULT_STACK_SIZE,
+                              expected_shadow_stack_size);
+    EXPECT_EQ(NULL, test_thread, "Create test thread should have failed");
+}
+
 PORT_TEST(scstest, "com.android.kernel.scstest");

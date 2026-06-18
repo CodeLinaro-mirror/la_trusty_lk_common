@@ -29,6 +29,7 @@
 __BEGIN_CDECLS
 
 #define DSB __asm__ volatile("dsb sy" ::: "memory")
+#define DSB_OP(op) __asm__ volatile("dsb " #op ::: "memory")
 #define ISB __asm__ volatile("isb" ::: "memory")
 
 #define STRINGIFY(x) #x
