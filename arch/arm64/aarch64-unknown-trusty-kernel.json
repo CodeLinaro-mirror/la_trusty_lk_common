@@ -1,5 +1,6 @@
 {
     "abi": "softfloat",
+    "rustc-abi": "softfloat",
     "arch": "aarch64",
     "crt-objects-fallback": "musl",
     "crt-static-default": false,
