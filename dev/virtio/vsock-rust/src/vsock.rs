@@ -410,7 +410,7 @@ fn vsock_connection_lookup_cookie(
 ) -> Result<(), ()> {
     vsock_connection_lookup_by(
         connections,
-        |c: &Arc<VsockConnection>| eq(c.state.lock().href.as_ptr().cast::<c_void>(), cookie),
+        |c: &Arc<VsockConnection>| eq(Arc::as_ptr(c).cast::<c_void>(), cookie),
         f,
     )
 }
@@ -733,7 +733,7 @@ where
         // Initialize the cookie here so vsock_connection_lookup_cookie works
         // correctly past this point. See comment in vsock_connect_tipc w.r.t.
         // the choice of what to use as the cookie.
-        let cookie = state.href.as_mut_ptr() as *mut c_void;
+        let cookie = Arc::as_ptr(&c) as *mut c_void;
         state.href.set_cookie(cookie);
         state.href.set_emask(!0);
         state.href.set_id(c.metadata.peer.port);
@@ -847,7 +847,7 @@ where
 
         // We cannot use the address of the connection as the cookie as it may move.
         // Use the heap address of the `handle_ref` instead as it will not get moved.
-        let cookie = state.href.as_mut_ptr() as *mut c_void;
+        let cookie = Arc::as_ptr(c) as *mut c_void;
         state.href.set_cookie(cookie);
         state.href.set_emask(!0);
         state.href.set_id(c.metadata.peer.port);
