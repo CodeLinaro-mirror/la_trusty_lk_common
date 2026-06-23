@@ -467,6 +467,7 @@ impl VsockRxEvent {
 
 enum VsockTxActionKind {
     CreditUpdate,
+    Reset,
 }
 
 struct VsockTxAction {
@@ -501,6 +502,8 @@ impl VsockTxActionQueue {
     }
 
     pub fn enqueue_action(&self, a: VsockTxAction) -> Result<(), LkError> {
+        // TODO: `push_back` may allocate. We need resource limits here so a
+        // malicious peer can't trigger unlimited memory use.
         self.queue.lock().push_back(a);
         self.source.signal()
     }
@@ -863,8 +866,13 @@ where
         Ok(())
     }
 
-    fn vsock_send_reset(&self, peer: VsockAddr, local_port: u32) {
-        let _ = self.connection_manager.force_close(peer, local_port);
+    fn vsock_enqueue_reset(&self, peer: VsockAddr, local_port: u32) {
+        if let Err(e) = self.tx_action_queue.enqueue_action(VsockTxAction {
+            metadata: VsockConnectionMetadata { peer, local_port },
+            kind: VsockTxActionKind::Reset,
+        }) {
+            error!("failed to enqueue reset: {e:?}");
+        }
     }
 
     fn print_stats(&self) {
@@ -1042,7 +1050,7 @@ where
             VsockEventType::ConnectionRequest => {
                 if let Err(e) = device.vsock_rx_op_request(transport_kind, source, destination) {
                     error!("error during vsock connection request: {e:?}");
-                    device.vsock_send_reset(source, destination.port);
+                    device.vsock_enqueue_reset(source, destination.port);
                 }
             }
             VsockEventType::Connected => {
@@ -1055,15 +1063,16 @@ where
 
                     if let Err(e) = device.handle_set.attach(&mut state.href) {
                         error!("failed to attach connection: {e:?}");
-                        device.vsock_send_reset(metadata.peer, metadata.local_port);
+                        device.vsock_enqueue_reset(metadata.peer, metadata.local_port);
                         return ConnectionStateAction::Remove;
                     }
 
                     state.status = VsockConnectionStatus::Active;
                     ConnectionStateAction::None
                 })
-                .inspect_err(|_| {
-                    warn!("got packet for unknown connection");
+                .inspect_err(|e| {
+                    warn!("got packet for unknown connection {source:?}, local port {lp}: {e:?}");
+                    device.vsock_enqueue_reset(source, lp);
                 });
             }
             VsockEventType::Received { length } => {
@@ -1128,8 +1137,7 @@ where
                     };
                     if let Err(e) = res {
                         error!("failed to receive data from vsock connection:  {e:?}");
-                        device.vsock_send_reset(metadata.peer, metadata.local_port);
-
+                        device.vsock_enqueue_reset(metadata.peer, metadata.local_port);
                         return ConnectionStateAction::Remove;
                     }
                     ConnectionStateAction::None
@@ -1267,6 +1275,17 @@ where
                         {
                             warn!(
                                 "failed to update credit for peer {:?}, local port {}: {:?}",
+                                action.metadata.peer, action.metadata.local_port, e,
+                            );
+                        }
+                    }
+                    VsockTxActionKind::Reset => {
+                        if let Err(e) = device
+                            .connection_manager
+                            .force_close(action.metadata.peer, action.metadata.local_port)
+                        {
+                            warn!(
+                                "failed to send reset to peer {:?}, local port {}: {:?}",
                                 action.metadata.peer, action.metadata.local_port, e,
                             );
                         }
