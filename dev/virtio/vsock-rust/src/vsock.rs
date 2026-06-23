@@ -353,12 +353,14 @@ enum ConnectionStateAction {
 }
 
 fn vsock_connection_lookup_by(
-    connections: &mut Vec<Arc<VsockConnection>>,
+    connections: &Mutex<Vec<Arc<VsockConnection>>>,
     predicate: impl Fn(&VsockConnection) -> bool,
     f: impl FnOnce(&VsockConnectionMetadata, &mut VsockConnectionState) -> ConnectionStateAction,
 ) -> Result<(), ()> {
-    let index = connections.iter().position(|c| predicate(c)).ok_or(())?;
-    let c = connections[index].clone();
+    // We need to release the connections lock before calling the closure `f` below so clone the
+    // connection `Arc` to get an owned value without a lifetime tied to the connections mutex
+    // guard.
+    let c = connections.lock().iter().find(|&x| predicate(x)).map(Arc::clone).ok_or(())?;
     let mut state = c.state.lock();
     let action = f(&c.metadata, &mut state);
     if action == ConnectionStateAction::None {
@@ -366,14 +368,26 @@ fn vsock_connection_lookup_by(
     }
 
     if vsock_connection_close(&c.metadata, &mut state, action) {
-        connections.swap_remove(index);
+        let mut connections_locked = connections.lock();
+        // The index above may have been invalidated if another thread removed a connection after we
+        // released the connections lock so we need to recompute it. Since we already have an
+        // Arc to the VsockConnection we need to close we can just compare the pointer addresses
+        // instead of checking the VsockConnection fields.
+        // TODO: Use the slotmap crate to avoid needing to recompute the index
+        let index =
+            connections_locked.iter().position(|lc| Arc::ptr_eq(&c, lc)).ok_or(()).inspect_err(
+                |_| {
+                    warn!("missing expected connection in connections list");
+                },
+            )?;
+        connections_locked.swap_remove(index);
     }
 
     Ok(())
 }
 
 fn vsock_connection_lookup_peer(
-    connections: &mut Vec<Arc<VsockConnection>>,
+    connections: &Mutex<Vec<Arc<VsockConnection>>>,
     peer: VsockAddr,
     local_port: u32,
     f: impl FnOnce(&VsockConnectionMetadata, &mut VsockConnectionState) -> ConnectionStateAction,
@@ -386,7 +400,7 @@ fn vsock_connection_lookup_peer(
 }
 
 fn vsock_connection_lookup_cookie(
-    connections: &mut Vec<Arc<VsockConnection>>,
+    connections: &Mutex<Vec<Arc<VsockConnection>>>,
     cookie: *mut c_void,
     f: impl FnOnce(&VsockConnectionMetadata, &mut VsockConnectionState) -> ConnectionStateAction,
 ) -> Result<(), ()> {
@@ -1060,7 +1074,7 @@ where
             VsockEventType::Connected => {
                 debug!("connected destination: {destination:?}");
 
-                let connections = &mut *device.connections.lock();
+                let connections = &device.connections;
                 let lp = destination.port;
                 let _ = vsock_connection_lookup_peer(connections, source, lp, |metadata, state| {
                     debug_assert!(state.status == VsockConnectionStatus::TipcOnly);
@@ -1082,7 +1096,7 @@ where
             VsockEventType::Received { length } => {
                 debug!("recv destination: {destination:?}");
 
-                let connections = &mut *device.connections.lock();
+                let connections = &device.connections;
                 let lp = destination.port;
                 let _ = vsock_connection_lookup_peer(connections, source, lp, |metadata, state| {
                     let res = match state.status {
@@ -1152,9 +1166,8 @@ where
             }
             VsockEventType::Disconnected { reason } => {
                 debug!("disconnected from peer. reason: {reason:?}");
-                let connections = &mut *device.connections.lock();
                 let lp = destination.port;
-                let _ = vsock_connection_lookup_peer(connections, source, lp, |_, _| {
+                let _ = vsock_connection_lookup_peer(&device.connections, source, lp, |_, _| {
                     ConnectionStateAction::Remove
                 })
                 .inspect_err(|_| {
@@ -1304,9 +1317,8 @@ where
         // existing vsock connection and handle it based on the state of the TIPC side. If there is
         // no matching vsock connection the handle must belong to a TIPC server making an outgoing
         // connection which is handled at the bottom and in tipc_connect_vsock.
-        let mut connections = device.connections.lock();
         let cookie = href.cookie();
-        let _ = vsock_connection_lookup_cookie(&mut connections, cookie, |metadata, state| {
+        let _ = vsock_connection_lookup_cookie(&device.connections, cookie, |metadata, state| {
             if href.id() != state.href.id() {
                 panic!(
                     "unexpected id {:?} != {:?} for connection {}",
@@ -1436,7 +1448,6 @@ where
                 port_hrefs.iter_mut().position(|phref| phref.handle() == href.handle())
             {
                 if href.emask() & IPC_HANDLE_POLL_READY != 0 {
-                    drop(connections);
                     if let Err(e) =
                         device.tipc_connect_vsock(&TIPC_TO_VSOCK_MAPPINGS[idx], &mut href)
                     {
