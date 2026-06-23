@@ -354,20 +354,11 @@ enum ConnectionStateAction {
     Remove,
 }
 
-fn vsock_connection_lookup_by(
+fn vsock_connection_update(
     connections: &Mutex<Vec<Arc<VsockConnection>>>,
-    predicate: impl Fn(&Arc<VsockConnection>) -> bool,
-    f: impl FnOnce(&Arc<VsockConnection>) -> ConnectionStateAction,
+    c: Arc<VsockConnection>,
+    action: ConnectionStateAction,
 ) -> Result<(), ()> {
-    // We need to release the connections lock before calling the closure `f` below so clone the
-    // connection `Arc` to get an owned value without a lifetime tied to the connections mutex
-    // guard.
-    let c = connections.lock().iter().find(|&x| predicate(x)).map(Arc::clone).ok_or(())?;
-    let action = f(&c);
-    if action == ConnectionStateAction::None {
-        return Ok(());
-    }
-
     let remove_connection = {
         let mut connection_locked = c.state.lock();
         vsock_connection_close(&c.metadata, &mut connection_locked, action)
@@ -387,6 +378,25 @@ fn vsock_connection_lookup_by(
             )?;
         connections_locked.swap_remove(index);
     }
+
+    Ok(())
+}
+
+fn vsock_connection_lookup_by(
+    connections: &Mutex<Vec<Arc<VsockConnection>>>,
+    predicate: impl Fn(&Arc<VsockConnection>) -> bool,
+    f: impl FnOnce(&Arc<VsockConnection>) -> ConnectionStateAction,
+) -> Result<(), ()> {
+    // We need to release the connections lock before calling the closure `f` below so clone the
+    // connection `Arc` to get an owned value without a lifetime tied to the connections mutex
+    // guard.
+    let c = connections.lock().iter().find(|&x| predicate(x)).map(Arc::clone).ok_or(())?;
+    let action = f(&c);
+    if action == ConnectionStateAction::None {
+        return Ok(());
+    }
+
+    vsock_connection_update(connections, c, action)?;
 
     Ok(())
 }
@@ -486,7 +496,7 @@ impl VsockRxEvent {
 
 enum VsockTxActionKind {
     CreditUpdate,
-    Reset,
+    Reset(Option<Arc<VsockConnection>>),
     Accept(socket::Connection),
 }
 
@@ -895,10 +905,15 @@ where
         Ok(())
     }
 
-    fn vsock_enqueue_reset(&self, peer: VsockAddr, local_port: u32) {
+    fn vsock_enqueue_reset(
+        &self,
+        peer: VsockAddr,
+        local_port: u32,
+        connection: Option<Arc<VsockConnection>>,
+    ) {
         if let Err(e) = self.tx_action_queue.enqueue_action(VsockTxAction {
             metadata: VsockConnectionMetadata { peer, local_port },
-            kind: VsockTxActionKind::Reset,
+            kind: VsockTxActionKind::Reset(connection),
         }) {
             error!("failed to enqueue reset: {e:?}");
         }
@@ -1080,7 +1095,7 @@ where
             VsockEventType::ConnectionRequest => {
                 if let Err(e) = device.vsock_rx_op_request(transport_kind, source, destination) {
                     error!("error during vsock connection request: {e:?}");
-                    device.vsock_enqueue_reset(source, destination.port);
+                    device.vsock_enqueue_reset(source, destination.port, None);
                 } else if let Some(c) = new_connection.take() {
                     if let Err(e) = device.tx_action_queue.enqueue_action(VsockTxAction {
                         metadata: VsockConnectionMetadata {
@@ -1090,7 +1105,7 @@ where
                         kind: VsockTxActionKind::Accept(c),
                     }) {
                         error!("failed to enqueue accept: {e:?}");
-                        device.vsock_enqueue_reset(source, destination.port);
+                        device.vsock_enqueue_reset(source, destination.port, None);
                     }
                 }
             }
@@ -1108,8 +1123,9 @@ where
                             device.vsock_enqueue_reset(
                                 connection.metadata.peer,
                                 connection.metadata.local_port,
+                                Some(connection.clone()),
                             );
-                            return ConnectionStateAction::Remove;
+                            return ConnectionStateAction::Close;
                         }
 
                         state.status = VsockConnectionStatus::Active;
@@ -1119,7 +1135,7 @@ where
                         warn!(
                             "got packet for unknown connection {source:?}, local port {lp}: {e:?}"
                         );
-                        device.vsock_enqueue_reset(source, lp);
+                        device.vsock_enqueue_reset(source, lp, None);
                     });
             }
             VsockEventType::Received { length } => {
@@ -1187,8 +1203,9 @@ where
                             device.vsock_enqueue_reset(
                                 connection.metadata.peer,
                                 connection.metadata.local_port,
+                                Some(connection.clone()),
                             );
-                            return ConnectionStateAction::Remove;
+                            return ConnectionStateAction::Close;
                         }
                         ConnectionStateAction::None
                     })
@@ -1200,26 +1217,24 @@ where
                 debug!("disconnected from peer. reason: {reason:?}");
 
                 // TODO: needed to make simplified poll work like version used in tip-of-tree
-                if reason == socket::DisconnectReason::Shutdown {
-                    device
-                        .tx_action_queue
-                        .enqueue_action(VsockTxAction {
-                            metadata: VsockConnectionMetadata {
-                                peer: source,
-                                local_port: destination.port,
-                            },
-                            kind: VsockTxActionKind::Reset,
-                        })
-                        .unwrap();
-                }
-
                 let lp = destination.port;
-                let _ = vsock_connection_lookup_peer(&device.connections, source, lp, |_| {
-                    ConnectionStateAction::Remove
-                })
-                .inspect_err(|_| {
-                    warn!("got disconnect ({reason:?}) for unknown connection");
-                });
+                let _ =
+                    vsock_connection_lookup_peer(&device.connections, source, lp, |connection| {
+                        if reason == socket::DisconnectReason::Shutdown {
+                            device.vsock_enqueue_reset(
+                                connection.metadata.peer,
+                                connection.metadata.local_port,
+                                Some(connection.clone()),
+                            );
+
+                            return ConnectionStateAction::Close;
+                        }
+
+                        ConnectionStateAction::Remove
+                    })
+                    .inspect_err(|_| {
+                        warn!("got disconnect ({reason:?}) for unknown connection");
+                    });
             }
             VsockEventType::CreditUpdate => { /* nothing to do */ }
             VsockEventType::CreditRequest => {
@@ -1379,15 +1394,33 @@ where
                             );
                         }
                     }
-                    VsockTxActionKind::Reset => {
-                        if let Err(e) = device
-                            .connection_manager
-                            .force_close(action.metadata.peer, action.metadata.local_port)
-                        {
-                            warn!(
-                                "failed to send reset to peer {:?}, local port {}: {:?}",
-                                action.metadata.peer, action.metadata.local_port, e,
-                            );
+                    VsockTxActionKind::Reset(maybe_connection) => {
+                        // We might have received a `Reset` from the peer after the
+                        // other thread queued this; check here and skip the `force_close`
+                        // call since then crate will just return an error.
+                        let already_closed = maybe_connection.as_ref().is_some_and(|connection| {
+                            connection.state.lock().status == VsockConnectionStatus::Closed
+                        });
+                        if !already_closed {
+                            if let Err(e) = device
+                                .connection_manager
+                                .force_close(action.metadata.peer, action.metadata.local_port)
+                            {
+                                warn!(
+                                    "failed to reset {:?}: {:?}, connection might be closed: {:?}",
+                                    action.metadata.peer, action.metadata.local_port, e,
+                                );
+                            }
+
+                            if let Some(connection) = maybe_connection {
+                                if let Err(e) = vsock_connection_update(
+                                    &device.connections,
+                                    connection,
+                                    ConnectionStateAction::Remove,
+                                ) {
+                                    warn!("failed to remove connection: {:?}", e);
+                                }
+                            }
                         }
                     }
                 }
