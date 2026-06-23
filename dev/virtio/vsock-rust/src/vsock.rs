@@ -81,6 +81,7 @@ use rust_support::thread::Priority;
 use trusty::create_event_pair;
 use trusty::EventClient;
 use trusty::EventSource;
+use virtio_drivers_and_devices::device::socket;
 use virtio_drivers_and_devices::device::socket::SocketError;
 use virtio_drivers_and_devices::device::socket::VirtIOSocket;
 use virtio_drivers_and_devices::device::socket::VsockAddr;
@@ -486,6 +487,7 @@ impl VsockRxEvent {
 enum VsockTxActionKind {
     CreditUpdate,
     Reset,
+    Accept(socket::Connection),
 }
 
 struct VsockTxAction {
@@ -1023,8 +1025,9 @@ where
 
     loop {
         // TODO: handle case where poll returns SocketError::OutputBufferTooShort
-        let event =
-            pending.pop_front().or_else(|| device.connection_manager.poll().expect("poll failed"));
+        let event = pending
+            .pop_front()
+            .or_else(|| device.connection_manager.poll_direct().expect("poll failed"));
 
         if event.is_none() {
             if terminate {
@@ -1070,7 +1073,7 @@ where
             continue;
         }
 
-        let VsockEvent { source, destination, event_type, buffer_status, new_connection } =
+        let VsockEvent { source, destination, event_type, buffer_status, mut new_connection } =
             event.unwrap();
 
         match event_type {
@@ -1078,6 +1081,17 @@ where
                 if let Err(e) = device.vsock_rx_op_request(transport_kind, source, destination) {
                     error!("error during vsock connection request: {e:?}");
                     device.vsock_enqueue_reset(source, destination.port);
+                } else if let Some(c) = new_connection.take() {
+                    if let Err(e) = device.tx_action_queue.enqueue_action(VsockTxAction {
+                        metadata: VsockConnectionMetadata {
+                            peer: source,
+                            local_port: destination.port,
+                        },
+                        kind: VsockTxActionKind::Accept(c),
+                    }) {
+                        error!("failed to enqueue accept: {e:?}");
+                        device.vsock_enqueue_reset(source, destination.port);
+                    }
                 }
             }
             VsockEventType::Connected => {
@@ -1153,7 +1167,7 @@ where
                                         destination,
                                         event_type,
                                         buffer_status,
-                                        new_connection,
+                                        new_connection: None,
                                     });
                                     // NOTE: on one hand, we want to wait for the tipc connection to become ready
                                     // or unblocked. on the other, we want to pick up incoming events as soon as we
@@ -1184,6 +1198,21 @@ where
             }
             VsockEventType::Disconnected { reason } => {
                 debug!("disconnected from peer. reason: {reason:?}");
+
+                // TODO: needed to make simplified poll work like version used in tip-of-tree
+                if reason == socket::DisconnectReason::Shutdown {
+                    device
+                        .tx_action_queue
+                        .enqueue_action(VsockTxAction {
+                            metadata: VsockConnectionMetadata {
+                                peer: source,
+                                local_port: destination.port,
+                            },
+                            kind: VsockTxActionKind::Reset,
+                        })
+                        .unwrap();
+                }
+
                 let lp = destination.port;
                 let _ = vsock_connection_lookup_peer(&device.connections, source, lp, |_| {
                     ConnectionStateAction::Remove
@@ -1194,8 +1223,17 @@ where
             }
             VsockEventType::CreditUpdate => { /* nothing to do */ }
             VsockEventType::CreditRequest => {
-                // Polling the VsockConnectionManager won't return this event type
-                panic!("don't know how to handle credit requests");
+                // TODO: needed to make simplified poll work like version used in tip-of-tree
+                device
+                    .tx_action_queue
+                    .enqueue_action(VsockTxAction {
+                        metadata: VsockConnectionMetadata {
+                            peer: source,
+                            local_port: destination.port,
+                        },
+                        kind: VsockTxActionKind::CreditUpdate,
+                    })
+                    .unwrap();
             }
         }
     }
@@ -1226,6 +1264,7 @@ where
     let mut timeout = Duration::MAX;
     let ten_secs = Duration::from_secs(10);
     let mut tx_buffer = vec![0u8; PAGE_SIZE].into_boxed_slice();
+    let mut deferred_accept = Vec::new();
 
     // The vsock tx thread waits on a handle set so the rx thread uses several event sources to
     // signal different event clients. This function attaches an event client to the handle set to
@@ -1303,6 +1342,13 @@ where
             let mut next = device.tx_action_queue.queue.lock().pop_front();
             while let Some(action) = next {
                 match action.kind {
+                    VsockTxActionKind::Accept(c) => {
+                        if get_port_name(action.metadata.local_port) == Some(c"") {
+                            device.connection_manager.accept(c).unwrap();
+                        } else {
+                            deferred_accept.push((c, action.metadata));
+                        }
+                    }
                     VsockTxActionKind::CreditUpdate => {
                         if let Err(e) = device
                             .connection_manager
@@ -1374,6 +1420,25 @@ where
                     if res.is_err() {
                         warn!("failed to send connected status message");
                     }
+                } else {
+                    // Find the index of the vsock connection request with the metadata for the
+                    // given channel handle. This must be in the list because the channel handle
+                    // only exists after ipc_port_connect_async_peer_id is called and the latter
+                    // only happens in response to receiving a vsock connection request.
+                    let idx = deferred_accept
+                        .iter()
+                        .position(|(_req, metadata)| {
+                            metadata.peer == c.metadata.peer
+                                && metadata.local_port == c.metadata.local_port
+                        })
+                        .unwrap();
+                    // Get the connection out of the list. This doesn't necessarily preserve the
+                    // order of the remaining elements, but they're all for distinct connections and
+                    // it doesn't matter if those don't get processed in the order they were
+                    // received.
+                    let (c, _metadata) = deferred_accept.swap_remove(idx);
+                    // TODO: report errors properly
+                    device.connection_manager.accept(c).unwrap();
                 }
             }
             if href.emask() & IPC_HANDLE_POLL_MSG != 0 {
