@@ -690,7 +690,7 @@ where
         &self,
         port: &TipcToVsockMapping,
         href: &mut HandleRef<c_void>,
-    ) -> Result<Arc<VsockConnection>, Error> {
+    ) -> Result<(), Error> {
         debug!("got tipc connection on {:?}", port.name);
 
         // Pick a random unused 32-bit source port; the probability
@@ -700,16 +700,10 @@ where
             let mut src_port_bytes = [0; 4];
             rand_get_bytes(&mut src_port_bytes[..]);
             src_port = u32::from_ne_bytes(src_port_bytes);
-            if self.port_is_listening(src_port) {
+            if !self.port_is_listening(src_port) {
                 // Don't use listening port numbers for outgoing connections
                 // to avoid conflicts with incoming connections.
-                continue;
-            }
-
-            match self.connection_manager.connect(port.addr, src_port) {
-                Ok(()) => break,
-                Err(VirtioError::SocketDeviceError(SocketError::ConnectionExists)) => continue,
-                Err(e) => return Err(Error::Virtio(e)),
+                break;
             }
         }
 
@@ -717,6 +711,14 @@ where
         let mut state = c.state.lock();
         state.tipc_port_name = Some(port.name.to_owned());
         state.status = VsockConnectionStatus::TipcOnly;
+
+        // Initialize the cookie here so vsock_connection_lookup_cookie works
+        // correctly past this point. See comment in vsock_connect_tipc w.r.t.
+        // the choice of what to use as the cookie.
+        let cookie = state.href.as_mut_ptr() as *mut c_void;
+        state.href.set_cookie(cookie);
+        state.href.set_emask(!0);
+        state.href.set_id(c.metadata.peer.port);
 
         let mut peer_uuid_ptr = core::ptr::null();
         // SAFETY:
@@ -732,7 +734,6 @@ where
         };
         if ret < 0 {
             error!("failed to accept connection on {:?}: {ret} ", port.name);
-            let _ = self.connection_manager.force_close(c.metadata.peer, c.metadata.local_port);
             LkError::from_lk(ret)?;
         }
 
@@ -744,23 +745,26 @@ where
         if !port.allowed_uuids.is_empty() && !port.allowed_uuids.contains(&peer_uuid) {
             error!("client {:?} not allowed on {:?}: {ret} ", peer_uuid, port.name);
             state.href.handle_close();
-            let _ = self.connection_manager.force_close(c.metadata.peer, c.metadata.local_port);
             return Err(LkError::ERR_NOT_ALLOWED.into());
         }
-
-        // Initialize the cookie here so vsock_connection_lookup_cookie works
-        // correctly past this point. See comment in vsock_connect_tipc w.r.t.
-        // the choice of what to use as the cookie.
-        let cookie = state.href.as_mut_ptr() as *mut c_void;
-        state.href.set_cookie(cookie);
-        state.href.set_emask(!0);
-        state.href.set_id(c.metadata.peer.port);
-
         drop(state);
+        // Connection is ready, push it to the list
+        self.connections.lock().push(c.clone());
+
+        // TODO: `connect` might return `SocketDeviceError(ConnectionExists)`
+        // if we picked a source port that is already in use; in that case
+        // we should re-roll and try again.
+        if let Err(e) = self.connection_manager.connect(port.addr, src_port) {
+            c.state.lock().href.handle_close();
+            // Remove the connection from the list.
+            // TODO: Use a constant time algorithm here.
+            self.connections.lock().retain(|lc| !Arc::ptr_eq(&c, lc));
+            return Err(Error::Virtio(e));
+        }
 
         debug!("accepted tipc connection on {:?}", port.name);
 
-        Ok(c)
+        Ok(())
     }
 
     fn vsock_connect_tipc(
@@ -1300,9 +1304,9 @@ where
         // existing vsock connection and handle it based on the state of the TIPC side. If there is
         // no matching vsock connection the handle must belong to a TIPC server making an outgoing
         // connection which is handled at the bottom and in tipc_connect_vsock.
-        let connections = &mut *device.connections.lock();
+        let mut connections = device.connections.lock();
         let cookie = href.cookie();
-        let _ = vsock_connection_lookup_cookie(connections, cookie, |metadata, state| {
+        let _ = vsock_connection_lookup_cookie(&mut connections, cookie, |metadata, state| {
             if href.id() != state.href.id() {
                 panic!(
                     "unexpected id {:?} != {:?} for connection {}",
@@ -1432,9 +1436,11 @@ where
                 port_hrefs.iter_mut().position(|phref| phref.handle() == href.handle())
             {
                 if href.emask() & IPC_HANDLE_POLL_READY != 0 {
-                    match device.tipc_connect_vsock(&TIPC_TO_VSOCK_MAPPINGS[idx], &mut href) {
-                        Ok(c) => connections.push(c),
-                        Err(e) => error!("failed to accept tipc connection {e:?})"),
+                    drop(connections);
+                    if let Err(e) =
+                        device.tipc_connect_vsock(&TIPC_TO_VSOCK_MAPPINGS[idx], &mut href)
+                    {
+                        error!("failed to accept tipc connection {e:?})");
                     }
                 } else if href.emask() != 0 {
                     warn!("unexpected port emask {:x}", href.emask());
