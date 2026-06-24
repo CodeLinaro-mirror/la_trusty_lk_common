@@ -248,6 +248,17 @@ static inline bool bst_insert(struct bst_root *root, struct bst_node *node,
 void bst_delete(struct bst_root *root, struct bst_node *node);
 
 /**
+ * bst_is_inserted - Check if node is currently inserted in a tree.
+ * @node:   Node to check.
+ *
+ * Return: %true if the node is in a tree, %false otherwise.
+ */
+static inline bool bst_is_inserted(const struct bst_node *node) {
+    DEBUG_ASSERT(node);
+    return node->rank != 0;
+}
+
+/**
  * bst_prev - Get previous node.
  * @root:       Tree.
  * @node:       Node to move from.
