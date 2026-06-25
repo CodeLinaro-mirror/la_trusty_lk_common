@@ -31,6 +31,7 @@ use crate::msg::BusAddress;
 use crate::msg::MAX_NUM_SHM;
 use crate::msg::VIRTIO_MSG_FFA_UUID;
 use crate::sys::VIRTIO_CONFIG_S_DRIVER_OK;
+use crate::vsock::MutexFactory;
 use crate::vsock::TransportKind;
 use crate::vsock::VsockDevice;
 use crate::vsock::VsockRxEvent;
@@ -301,9 +302,14 @@ lazy_static! {
 
 fn start_per_device_threads(device: &'static VirtioMsgDevice, client_id: FFAClientId) {
     let transport = FFAMsgTransport::new(device, client_id);
-    let virtio_socket_device = VirtIOSocketDevice::<TrustyDeviceHal, _>::new(transport).unwrap();
-    let manager = VsockDeviceConnectionManager::new_with_capacity(virtio_socket_device, 4096);
-    let vsock_device = VsockDevice::new(manager);
+    let virtio_socket_device =
+        VirtIOSocketDevice::<TrustyDeviceHal, _, MutexFactory>::new(transport).unwrap();
+    let manager = VsockDeviceConnectionManager::<_, _, MutexFactory>::new_with_capacity(
+        virtio_socket_device,
+        4096,
+    );
+    let transport_kind = TransportKind::DeviceFFAMsg(client_id);
+    let vsock_device = VsockDevice::new(manager, transport_kind);
 
     // Create a unique name based off the VM ID for the event_source
     let evt_name = "vsock-tx-loop-".to_string() + &client_id.to_string();
@@ -341,11 +347,8 @@ fn start_per_device_threads(device: &'static VirtioMsgDevice, client_id: FFAClie
         .name(c"virtio_vsock_rx")
         .priority(Priority::HIGH)
         .spawn(move || {
-            let ret = crate::vsock::vsock_rx_loop(
-                device_for_rx,
-                TransportKind::DeviceFFAMsg(client_id),
-                Some(vm_ref_for_rx),
-            );
+            let ret =
+                crate::vsock::vsock_rx_loop(device_for_rx, transport_kind, Some(vm_ref_for_rx));
             debug!("vsock_rx_loop returned {ret:?}");
             ret.err().unwrap_or(LkError::NO_ERROR.into()).into_c()
         })
@@ -357,7 +360,7 @@ fn start_per_device_threads(device: &'static VirtioMsgDevice, client_id: FFAClie
         .spawn(move || {
             let ret = crate::vsock::vsock_tx_loop(
                 device_for_tx,
-                TransportKind::DeviceFFAMsg(client_id),
+                transport_kind,
                 Some(evt_client),
                 Some(vm_ref_for_tx),
             );

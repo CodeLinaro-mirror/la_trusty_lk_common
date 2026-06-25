@@ -38,6 +38,8 @@ use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::ffi::CString;
+use alloc::string::String;
+use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -70,11 +72,14 @@ use rust_support::ipc::IPC_CONNECT_WAIT_FOR_PORT;
 use rust_support::ipc::IPC_PORT_ALLOW_TA_CONNECT;
 use rust_support::ipc::IPC_PORT_PATH_MAX;
 use rust_support::sync::Mutex;
+use rust_support::sync::MutexGuard;
 use rust_support::thread;
 use rust_support::thread::sleep;
 use rust_support::thread::Builder;
 use rust_support::thread::Priority;
+use trusty::create_event_pair;
 use trusty::EventClient;
+use trusty::EventSource;
 use virtio_drivers_and_devices::device::socket::SocketError;
 use virtio_drivers_and_devices::device::socket::VirtIOSocket;
 use virtio_drivers_and_devices::device::socket::VsockAddr;
@@ -89,6 +94,8 @@ use virtio_drivers_and_devices::transport::SomeTransport;
 use virtio_drivers_and_devices::transport::Transport;
 use virtio_drivers_and_devices::Error as VirtioError;
 use virtio_drivers_and_devices::Hal;
+use virtio_drivers_and_devices::Lock;
+use virtio_drivers_and_devices::LockFactory;
 use virtio_drivers_and_devices::PAGE_SIZE;
 
 use rust_support::handle::HandleRef;
@@ -163,6 +170,14 @@ impl TransportKind {
             _ => false,
         }
     }
+
+    fn get_name(&self) -> String {
+        match self {
+            Self::DeviceFFAMsg(id) => alloc::format!("ffa_device_{id}"),
+            Self::DriverFFAMsg(id) => alloc::format!("ffa_driver__{id}"),
+            Self::DriverPCI => "pci_driver".to_string(),
+        }
+    }
 }
 
 struct TipcToVsockMapping {
@@ -210,6 +225,7 @@ enum VsockConnectionStatus {
     Closed,
 }
 
+#[derive(Copy, Clone)]
 struct VsockConnectionMetadata {
     peer: VsockAddr,
     local_port: u32,
@@ -449,32 +465,83 @@ impl VsockRxEvent {
     }
 }
 
+enum VsockTxActionKind {
+    CreditUpdate,
+    Reset,
+}
+
+struct VsockTxAction {
+    metadata: VsockConnectionMetadata,
+    kind: VsockTxActionKind,
+}
+
+// The rx thread may need to take an action (e.g. accepting/resetting a connection, sending a
+// credit update) in response to receiving a vsock packet or the state of the TIPC connection once
+// it forwards data received from the vsock side. However each thread should only use one virtqueue
+// so this shared queue allows the rx thread to signal the tx thread when it needs it to send
+// something on its behalf on the tx virtqueue. Calling the `enqueue_action` method pushes the
+// requested action onto the queue and signals an event source which the tx thread is waiting on
+// via the corresponding event client. This triggers the handle_set_wait in the tx thread to then
+// perform the action using the tx virtqueue.
+struct VsockTxActionQueue {
+    // signaled from the rx thread when it needs to perform an action that requires using the tx
+    // virtqueue
+    source: EventSource,
+    // added to the handle set the tx thread waits on
+    client: EventClient,
+    queue: Mutex<VecDeque<VsockTxAction>>,
+}
+
+impl VsockTxActionQueue {
+    pub fn new(evt_name: String) -> Self {
+        let evt_name =
+            CString::new(evt_name).expect("event source name should not include internal 0 byte");
+        let (source, client) = create_event_pair(evt_name, *Uuid::kernel())
+            .expect("could not create event source/client pair");
+        Self { source, client, queue: Mutex::new(VecDeque::new()) }
+    }
+
+    pub fn enqueue_action(&self, a: VsockTxAction) -> Result<(), LkError> {
+        // TODO: `push_back` may allocate. We need resource limits here so a
+        // malicious peer can't trigger unlimited memory use.
+        self.queue.lock().push_back(a);
+        self.source.signal()
+    }
+}
+
 pub struct VsockDevice<M>
 where
     M: VsockManager,
 {
     connections: Mutex<Vec<Arc<VsockConnection>>>,
     handle_set: HandleSet<c_void>,
-    connection_manager: Mutex<M>,
+    connection_manager: M,
     vsock_drop: Arc<Event>,
     rx_event: Arc<VsockRxEvent>,
+    tx_action_queue: VsockTxActionQueue,
 }
 
 impl<M> VsockDevice<M>
 where
     M: VsockManager,
 {
-    pub(crate) fn new(manager: M) -> Self {
+    pub(crate) fn new(manager: M, transport_kind: TransportKind) -> Self {
         let rx_event = VsockRxEvent {
             event: Event::new(false, EVENT_FLAG_AUTOUNSIGNAL),
             wake_reason: AtomicU32::new(VsockRxEvent::NONE),
         };
+        // Builds with multiple drivers/devices (e.g. pVM builds) need a unique suffix to
+        // differentiate the event sources for the different drivers/devices
+        let evt_name = "vsock-tx-action-queue-".to_string() + &transport_kind.get_name();
+        let tx_action_queue = VsockTxActionQueue::new(evt_name);
+
         Self {
             connections: Mutex::new(Vec::new()),
             handle_set: HandleSet::new(),
-            connection_manager: Mutex::new(manager),
+            connection_manager: manager,
             vsock_drop: Arc::new(Event::new(false, EVENT_FLAG_AUTOUNSIGNAL)),
             rx_event: Arc::new(rx_event),
+            tx_action_queue,
         }
     }
 
@@ -546,12 +613,8 @@ where
 
         let mut buffer = [0; IPC_PORT_PATH_MAX as usize];
         assert!(length < buffer.len());
-        let mut data_len = self
-            .connection_manager
-            .lock()
-            .deref_mut()
-            .recv(source, destination.port, &mut buffer)
-            .unwrap();
+        let mut data_len =
+            self.connection_manager.recv(source, destination.port, &mut buffer).unwrap();
         assert!(data_len == length);
         // allow manual connect from nc in line mode
         if buffer[data_len - 1] == b'\n' as _ {
@@ -632,7 +695,6 @@ where
 
         // Pick a random unused 32-bit source port; the probability
         // of collision should be pretty low if we pick randomly.
-        let mut cm = self.connection_manager.lock();
         let mut src_port;
         loop {
             let mut src_port_bytes = [0; 4];
@@ -644,7 +706,7 @@ where
                 continue;
             }
 
-            match cm.connect(port.addr, src_port) {
+            match self.connection_manager.connect(port.addr, src_port) {
                 Ok(()) => break,
                 Err(VirtioError::SocketDeviceError(SocketError::ConnectionExists)) => continue,
                 Err(e) => return Err(Error::Virtio(e)),
@@ -670,7 +732,7 @@ where
         };
         if ret < 0 {
             error!("failed to accept connection on {:?}: {ret} ", port.name);
-            let _ = cm.force_close(c.metadata.peer, c.metadata.local_port);
+            let _ = self.connection_manager.force_close(c.metadata.peer, c.metadata.local_port);
             LkError::from_lk(ret)?;
         }
 
@@ -682,7 +744,7 @@ where
         if !port.allowed_uuids.is_empty() && !port.allowed_uuids.contains(&peer_uuid) {
             error!("client {:?} not allowed on {:?}: {ret} ", peer_uuid, port.name);
             state.href.handle_close();
-            let _ = cm.force_close(c.metadata.peer, c.metadata.local_port);
+            let _ = self.connection_manager.force_close(c.metadata.peer, c.metadata.local_port);
             return Err(LkError::ERR_NOT_ALLOWED.into());
         }
 
@@ -785,8 +847,6 @@ where
         // we only drain the number of bytes that correspond to a single vsock event.
         state.rx_pending = self
             .connection_manager
-            .lock()
-            .deref_mut()
             .recv(source, destination.port, &mut state.rx_buffer[..length])
             .unwrap();
 
@@ -798,17 +858,21 @@ where
 
         state.tipc_try_send()?;
 
-        self.connection_manager
-            .lock()
-            .deref_mut()
-            .update_credit(metadata.peer, metadata.local_port)
-            .unwrap();
+        self.tx_action_queue.enqueue_action(VsockTxAction {
+            metadata: *metadata,
+            kind: VsockTxActionKind::CreditUpdate,
+        })?;
 
         Ok(())
     }
 
-    fn vsock_send_reset(&self, peer: VsockAddr, local_port: u32) {
-        let _ = self.connection_manager.lock().deref_mut().force_close(peer, local_port);
+    fn vsock_enqueue_reset(&self, peer: VsockAddr, local_port: u32) {
+        if let Err(e) = self.tx_action_queue.enqueue_action(VsockTxAction {
+            metadata: VsockConnectionMetadata { peer, local_port },
+            kind: VsockTxActionKind::Reset,
+        }) {
+            error!("failed to enqueue reset: {e:?}");
+        }
     }
 
     fn print_stats(&self) {
@@ -818,6 +882,33 @@ where
             connection.print_stats();
         }
     }
+}
+
+#[repr(transparent)]
+pub(crate) struct MutexWrapper<T>(Mutex<T>);
+
+impl<T: Send> Lock<T> for MutexWrapper<T> {
+    type Guard<'a>
+        = MutexGuard<'a, T>
+    where
+        T: 'a;
+
+    fn new(data: T) -> Self {
+        Self(Mutex::new(data))
+    }
+
+    fn lock<'a>(&'a self) -> Self::Guard<'a> {
+        self.0.lock()
+    }
+}
+
+pub(crate) struct MutexFactory;
+
+impl LockFactory for MutexFactory {
+    type Lock<T>
+        = MutexWrapper<T>
+    where
+        T: Send;
 }
 
 /// # Safety
@@ -845,25 +936,24 @@ where
 unsafe extern "C" fn vsock_pci_interrupt(
     arg: *mut core::ffi::c_void,
 ) -> rust_support::interrupt::handler_return {
-    let device_raw = arg as *const VsockDevice<VsockConnectionManager<PciHal, SomeTransport>>;
+    let device_raw =
+        arg as *const VsockDevice<VsockConnectionManager<PciHal, SomeTransport, MutexFactory>>;
 
     // SAFETY:
     // - `device` satisfy pointer to reference conversion requirements
     //   per the function preconditions.
     let device = unsafe { device_raw.as_ref().expect("non-null pointer") };
 
-    let manager = device.connection_manager.data_ptr();
-
     // SAFETY:
-    // - `manager` is a valid reference because it was obtained from `device` which is
-    //    guaranteed valid by the function preconditions.
-    // - `manager` points to an initialized VsockManager impl which is ready to acknowledge
-    //    underlying PCI transport per the function preconditions.
+    // - `device.connection_manager` is a valid reference because it was obtained from `device`
+    //    which is guaranteed valid by the function preconditions.
+    // - `device.connection_manager` points to an initialized VsockManager impl which is ready
+    //    to acknowledge underlying PCI transport per the function preconditions.
     // - **Concurrency**: Safe because `ack_interrupt` performs an MMIO operation
     //   (read-to-clear) on the ISR register. It does not modify Rust-managed memory,
     //   and the driver guarantees it does not access these specific hardware bits
     //   from the rx/tx threads.
-    let res = unsafe { VsockConnectionManager::ack_interrupt(manager) };
+    let res = unsafe { VsockConnectionManager::ack_interrupt(&device.connection_manager) };
     match res {
         InterruptStatus::QUEUE_INTERRUPT => {
             device.rx_event.signal(VsockRxEvent::QUEUE_EVENT);
@@ -900,20 +990,14 @@ where
     debug!("starting vsock_rx_loop");
 
     // Accept connections on port zero and each name port in the port map
-    {
-        let mut connection_manager_guard = device.connection_manager.lock();
-        let connection_manager = connection_manager_guard.deref_mut();
-
-        for entry in PORT_MAP {
-            connection_manager.listen(entry.port);
-        }
+    for entry in PORT_MAP {
+        device.connection_manager.listen(entry.port);
     }
 
     loop {
         // TODO: handle case where poll returns SocketError::OutputBufferTooShort
-        let event = pending
-            .pop_front()
-            .or_else(|| device.connection_manager.lock().deref_mut().poll().expect("poll failed"));
+        let event =
+            pending.pop_front().or_else(|| device.connection_manager.poll().expect("poll failed"));
 
         if event.is_none() {
             if terminate {
@@ -959,13 +1043,14 @@ where
             continue;
         }
 
-        let VsockEvent { source, destination, event_type, buffer_status } = event.unwrap();
+        let VsockEvent { source, destination, event_type, buffer_status, new_connection } =
+            event.unwrap();
 
         match event_type {
             VsockEventType::ConnectionRequest => {
                 if let Err(e) = device.vsock_rx_op_request(transport_kind, source, destination) {
                     error!("error during vsock connection request: {e:?}");
-                    device.vsock_send_reset(source, destination.port);
+                    device.vsock_enqueue_reset(source, destination.port);
                 }
             }
             VsockEventType::Connected => {
@@ -978,15 +1063,16 @@ where
 
                     if let Err(e) = device.handle_set.attach(&mut state.href) {
                         error!("failed to attach connection: {e:?}");
-                        device.vsock_send_reset(metadata.peer, metadata.local_port);
+                        device.vsock_enqueue_reset(metadata.peer, metadata.local_port);
                         return ConnectionStateAction::Remove;
                     }
 
                     state.status = VsockConnectionStatus::Active;
                     ConnectionStateAction::None
                 })
-                .inspect_err(|_| {
-                    warn!("got packet for unknown connection");
+                .inspect_err(|e| {
+                    warn!("got packet for unknown connection {source:?}, local port {lp}: {e:?}");
+                    device.vsock_enqueue_reset(source, lp);
                 });
             }
             VsockEventType::Received { length } => {
@@ -1034,6 +1120,7 @@ where
                                     destination,
                                     event_type,
                                     buffer_status,
+                                    new_connection,
                                 });
                                 // NOTE: on one hand, we want to wait for the tipc connection to become ready
                                 // or unblocked. on the other, we want to pick up incoming events as soon as we
@@ -1050,8 +1137,7 @@ where
                     };
                     if let Err(e) = res {
                         error!("failed to receive data from vsock connection:  {e:?}");
-                        device.vsock_send_reset(metadata.peer, metadata.local_port);
-
+                        device.vsock_enqueue_reset(metadata.peer, metadata.local_port);
                         return ConnectionStateAction::Remove;
                     }
                     ConnectionStateAction::None
@@ -1086,6 +1172,10 @@ where
 // is a VM. When this function returns the VmRef gets dropped decreasing the VM's refcount by 1.
 // The Arc<VsockDevice> also gets dropped. If it's the last refcount that triggers the VsockDevice
 // Drop impl which signals the `vsock_drop` event.
+//
+// Note that the evt_client argument is separate from the event client that this function listens on
+// to perform tx virtqueue actions for the rx thread. That event client is in the VsockDevice struct
+// shared between the two vsock threads.
 pub(crate) fn vsock_tx_loop<M>(
     device: Arc<VsockDevice<M>>,
     transport_kind: TransportKind,
@@ -1102,19 +1192,30 @@ where
     let ten_secs = Duration::from_secs(10);
     let mut tx_buffer = vec![0u8; PAGE_SIZE].into_boxed_slice();
 
-    let _evt_href = match &evt_client {
-        Some(evt_client) => {
-            // SAFETY: The handle argument is in an EventClient so it must have been initialized by
-            // a call to event_source_open which calls handle_init
-            let mut evt_href = unsafe { HandleRef::new(evt_client.handle()) };
-            evt_href.set_emask(!0);
-            evt_href.set_id(0);
-            evt_href.set_cookie(null_mut());
-            device.handle_set.attach(&mut evt_href).unwrap();
-            Some(evt_href)
-        }
-        None => None,
+    // The vsock tx thread waits on a handle set so the rx thread uses several event sources to
+    // signal different event clients. This function attaches an event client to the handle set to
+    // avoid duplicating this below. Note that the returned HandleRef must not be dropped or the
+    // handle will be detached and closed.
+    let attach_event_client = |evt_client: &EventClient| {
+        // SAFETY: The handle argument is in an EventClient so it must have been initialized by
+        // a call to event_source_open which calls handle_init
+        let mut evt_href = unsafe { HandleRef::new(evt_client.handle()) };
+        evt_href.set_emask(!0);
+        evt_href.set_id(0);
+        evt_href.set_cookie(null_mut());
+        device
+            .handle_set
+            .attach(&mut evt_href)
+            .expect("unable to attach event client handle to handle set");
+        evt_href
     };
+
+    // Bind the attach_event_client results to locals to avoid immediately dropping the returned
+    // `HandleRef`s. The evt_client argument passed in maybe `None` so we only call
+    // attach_event_client in the case where it's `Some`. The tx_action_queue event client in the
+    // shared VsockDevice struct is attached to the handle set unconditionally.
+    let _evt_href = evt_client.as_ref().map(attach_event_client);
+    let _tx_action_queue_evt_href = attach_event_client(&device.tx_action_queue.client);
 
     loop {
         let mut href = HandleRef::default();
@@ -1149,6 +1250,56 @@ where
                 return Ok(());
             }
         };
+
+        // Handle pending tx actions then continue to the next loop iteration which will call
+        // handle_set_wait again. This means we need to decrement the handle refcount in this branch
+        // since it skips the handle_decref at the end of the loop.
+        // FIXME: Use cookie instead
+        if href.handle() == device.tx_action_queue.client.handle() {
+            if let Err(e) = device.tx_action_queue.client.notify_handled() {
+                warn!("failed to notify tx action queue {:?}", e);
+            }
+            // SAFETY: The refcount was incremented by the handle_set_wait or handle_wait
+            unsafe { href.handle_decref() };
+
+            // We use a while loop with an explicit local variable for the next entry instead of a
+            // for loop to allow us to drop the lock while sending the credit update itself. Each
+            // iteration then grabs and releases the lock again to pop more entries.
+            let mut next = device.tx_action_queue.queue.lock().pop_front();
+            while let Some(action) = next {
+                match action.kind {
+                    VsockTxActionKind::CreditUpdate => {
+                        if let Err(e) = device
+                            .connection_manager
+                            .update_credit(action.metadata.peer, action.metadata.local_port)
+                        {
+                            warn!(
+                                "failed to update credit for peer {:?}, local port {}: {:?}",
+                                action.metadata.peer, action.metadata.local_port, e,
+                            );
+                        }
+                    }
+                    VsockTxActionKind::Reset => {
+                        if let Err(e) = device
+                            .connection_manager
+                            .force_close(action.metadata.peer, action.metadata.local_port)
+                        {
+                            warn!(
+                                "failed to send reset to peer {:?}, local port {}: {:?}",
+                                action.metadata.peer, action.metadata.local_port, e,
+                            );
+                        }
+                    }
+                }
+                next = device.tx_action_queue.queue.lock().pop_front();
+            }
+            continue;
+        }
+
+        // If the handle returned by handle_set_wait was not for a tx action, check if it matches an
+        // existing vsock connection and handle it based on the state of the TIPC side. If there is
+        // no matching vsock connection the handle must belong to a TIPC server making an outgoing
+        // connection which is handled at the bottom and in tipc_connect_vsock.
         let connections = &mut *device.connections.lock();
         let cookie = href.cookie();
         let _ = vsock_connection_lookup_cookie(connections, cookie, |metadata, state| {
@@ -1175,11 +1326,8 @@ where
                 // first message to signal a successful connection to the client.
                 if get_port_name(metadata.local_port) == Some(c"") {
                     let buffer = [0u8];
-                    let res = device.connection_manager.lock().send(
-                        metadata.peer,
-                        metadata.local_port,
-                        &buffer,
-                    );
+                    let res =
+                        device.connection_manager.send(metadata.peer, metadata.local_port, &buffer);
                     if res.is_err() {
                         warn!("failed to send connected status message");
                     }
@@ -1214,7 +1362,7 @@ where
                         state.tx_count += 1;
                         state.tx_since_rx += 1;
                         state.rx_since_tx = 0;
-                        match device.connection_manager.lock().send(
+                        match device.connection_manager.send(
                             metadata.peer,
                             metadata.local_port,
                             &tx_buffer[..msg_info.len],
@@ -1270,8 +1418,7 @@ where
                     metadata.peer,
                     metadata.local_port
                 );
-                let res =
-                    device.connection_manager.lock().shutdown(metadata.peer, metadata.local_port);
+                let res = device.connection_manager.shutdown(metadata.peer, metadata.local_port);
                 if let Err(e) = res {
                     warn!("failed to send shutdown command, connection removed? {e}");
                 } else {
@@ -1314,12 +1461,13 @@ impl<M: VsockManager> Drop for VsockDevice<M> {
 }
 
 pub(crate) fn vsock_init<T: Transport + 'static + Send, H: Hal + 'static>(
-    driver: VirtIOSocket<H, T, 4096>,
+    driver: VirtIOSocket<H, T, MutexFactory, 4096>,
     transport_kind: TransportKind,
     _irq_vector: Option<u32>, /* only used on aarch64 and x86_64 */
 ) -> Result<(), Error> {
-    let manager = VsockConnectionManager::new_with_capacity(driver, 4096);
-    let device_for_rx = Arc::new(VsockDevice::new(manager));
+    let manager =
+        VsockConnectionManager::<_, _, MutexFactory, 4096>::new_with_capacity(driver, 4096);
+    let device_for_rx = Arc::new(VsockDevice::new(manager, transport_kind));
     let device_for_tx = device_for_rx.clone();
 
     // In some builds, stack overflows can occur on both threads when using 8k stacks
