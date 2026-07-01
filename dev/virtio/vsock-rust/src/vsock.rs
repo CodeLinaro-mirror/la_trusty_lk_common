@@ -1264,7 +1264,17 @@ where
     let mut timeout = Duration::MAX;
     let ten_secs = Duration::from_secs(10);
     let mut tx_buffer = vec![0u8; PAGE_SIZE].into_boxed_slice();
+    // Vsock connection requests come in on the rx thread which signals the tx thread when it needs
+    // to accept them. If the port name is expected to come in the first vsock data packet the tx
+    // thread accepts immediately, otherwise it only accepts once the TIPC side is ready. The
+    // deferred_accept Vec tracks the connections in the latter group for which we defer sending the
+    // vsock accept until the TIPC side is up.
     let mut deferred_accept = Vec::new();
+    // The TIPC side does not come up until after the call to ipc_port_connect_async_peer_id from
+    // the rx thread. If the TIPC side comes up before the connection action enqueued by the rx
+    // thread is handled by the tx thread, the connection is put int pending_accept and accepted
+    // immediately once the enqueue action is handled.
+    let mut pending_accept = Vec::new();
 
     // The vsock tx thread waits on a handle set so the rx thread uses several event sources to
     // signal different event clients. This function attaches an event client to the handle set to
@@ -1333,10 +1343,29 @@ where
             while let Some(action) = next {
                 match action.kind {
                     VsockTxActionKind::Accept(c) => {
+                        // If the port name is in the first vsock data packet accept right away.
                         if get_port_name(action.metadata.local_port) == Some(c"") {
                             device.connection_manager.accept(c).unwrap();
                         } else {
-                            deferred_accept.push((c, action.metadata));
+                            // Otherwise check if the TIPC side has come up (in response to
+                            // ipc_port_connect_async_peer_id). If it has then accept here,
+                            // otherwise put it in the deferred_accept buffer for when the TIPC side
+                            // is up.
+                            let idx = pending_accept.iter().position(
+                                |metadata: &VsockConnectionMetadata| {
+                                    metadata.peer == action.metadata.peer
+                                        && metadata.local_port == action.metadata.local_port
+                                },
+                            );
+                            match idx {
+                                Some(found_idx) => {
+                                    pending_accept.swap_remove(found_idx);
+                                    if let Err(e) = device.connection_manager.accept(c) {
+                                        warn!("failed to accept connection {e:?}");
+                                    }
+                                }
+                                None => deferred_accept.push((c, action.metadata)),
+                            }
                         }
                     }
                     VsockTxActionKind::CreditUpdate => {
@@ -1424,23 +1453,30 @@ where
                     }
                 } else {
                     // Find the index of the vsock connection request with the metadata for the
-                    // given channel handle. This must be in the list because the channel handle
+                    // given channel handle. This may be in the list because the channel handle
                     // only exists after ipc_port_connect_async_peer_id is called and the latter
-                    // only happens in response to receiving a vsock connection request.
-                    let idx = deferred_accept
-                        .iter()
-                        .position(|(_req, metadata)| {
-                            metadata.peer == c.metadata.peer
-                                && metadata.local_port == c.metadata.local_port
-                        })
-                        .unwrap();
-                    // Get the connection out of the list. This doesn't necessarily preserve the
-                    // order of the remaining elements, but they're all for distinct connections and
-                    // it doesn't matter if those don't get processed in the order they were
-                    // received.
-                    let (c, _metadata) = deferred_accept.swap_remove(idx);
-                    // TODO: report errors properly
-                    device.connection_manager.accept(c).unwrap();
+                    // only happens in response to receiving a vsock connection request. It may also
+                    // not be in the deferred_accept list if the tx thread has not had a chance to
+                    // handle the accept action enqueued by the rx thread. In that case the
+                    // connection is added to the pending_accept buffer.
+                    let idx = deferred_accept.iter().position(|(_req, metadata)| {
+                        metadata.peer == c.metadata.peer
+                            && metadata.local_port == c.metadata.local_port
+                    });
+                    match idx {
+                        Some(found_idx) => {
+                            // Get the connection out of the list. This doesn't necessarily preserve the
+                            // order of the remaining elements, but they're all for distinct connections and
+                            // it doesn't matter if those don't get processed in the order they were
+                            // received.
+                            let (c, _metadata) = deferred_accept.swap_remove(found_idx);
+                            // TODO: report errors properly
+                            device.connection_manager.accept(c).unwrap();
+                        }
+                        None => {
+                            pending_accept.push(c.metadata);
+                        }
+                    }
                 }
             }
             if href.emask() & IPC_HANDLE_POLL_MSG != 0 {
