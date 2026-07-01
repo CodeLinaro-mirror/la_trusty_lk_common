@@ -54,6 +54,11 @@ use crate::sys::NUM_PRIORITIES;
 
 use crate::sys::DEFAULT_STACK_SIZE;
 
+pub fn r#yield() {
+    // SAFETY: The thread_yield call is unconditional and has no memory safety preconditions.
+    unsafe { crate::sys::thread_yield() };
+}
+
 pub fn sleep(dur: Duration) {
     let dur_ns: lk_time_ns_t = dur.as_nanos().try_into().expect("could not convert duration to ns");
     // Safety: trivially safe
