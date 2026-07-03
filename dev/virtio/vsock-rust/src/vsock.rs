@@ -1325,17 +1325,7 @@ where
             }
         };
 
-        // Handle pending tx actions then continue to the next loop iteration which will call
-        // handle_set_wait again. This means we need to decrement the handle refcount in this branch
-        // since it skips the handle_decref at the end of the loop.
-        // FIXME: Use cookie instead
-        if href.handle() == device.tx_action_queue.client.handle() {
-            if let Err(e) = device.tx_action_queue.client.notify_handled() {
-                warn!("failed to notify tx action queue {:?}", e);
-            }
-            // SAFETY: The refcount was incremented by the handle_set_wait or handle_wait
-            unsafe { href.handle_decref() };
-
+        {
             // We use a while loop with an explicit local variable for the next entry instead of a
             // for loop to allow us to drop the lock while sending the credit update itself. Each
             // iteration then grabs and releases the lock again to pop more entries.
@@ -1374,6 +1364,18 @@ where
                 }
                 next = device.tx_action_queue.queue.lock().pop_front();
             }
+        }
+
+        // Handle pending tx actions then continue to the next loop iteration which will call
+        // handle_set_wait again. This means we need to decrement the handle refcount in this branch
+        // since it skips the handle_decref at the end of the loop.
+        // FIXME: Use cookie instead
+        if href.handle() == device.tx_action_queue.client.handle() {
+            if let Err(e) = device.tx_action_queue.client.notify_handled() {
+                warn!("failed to notify tx action queue {:?}", e);
+            }
+            // SAFETY: The refcount was incremented by the handle_set_wait or handle_wait
+            unsafe { href.handle_decref() };
             continue;
         }
 
