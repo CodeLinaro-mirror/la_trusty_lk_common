@@ -1040,9 +1040,11 @@ where
 
     loop {
         // TODO: handle case where poll returns SocketError::OutputBufferTooShort
-        let event = pending
-            .pop_front()
-            .or_else(|| device.connection_manager.poll_direct().expect("poll failed"));
+        while let Some(ev) = device.connection_manager.poll_direct().expect("poll failed") {
+            // TODO: when pending is empty, skip the push-pop of one element
+            pending.push_back(ev);
+        }
+        let event = pending.pop_front();
 
         if event.is_none() {
             if terminate {
@@ -1177,14 +1179,25 @@ where
                                     warn!("got data while still waiting for tipc connection");
                                     Err(LkError::ERR_BAD_STATE.into())
                                 } else {
-                                    // requeue pending event.
-                                    pending.push_back(VsockEvent {
+                                    // Requeue pending event. This cannot always go at the back
+                                    // since there may be other vsock packets for the same
+                                    // connection pending. Instead we find the next pending vsock
+                                    // packet for the connection and insert it before that. If there
+                                    // are no other pending vsock packets we place it at the back.
+                                    let requeued_event = VsockEvent {
                                         source,
                                         destination,
                                         event_type,
                                         buffer_status,
                                         new_connection: None,
+                                    };
+                                    let idx_next_event = pending.iter().position(|ev| {
+                                        ev.source == source && ev.destination == destination
                                     });
+                                    match idx_next_event {
+                                        Some(idx) => pending.insert(idx, requeued_event),
+                                        None => pending.push_back(requeued_event),
+                                    }
                                     // NOTE: on one hand, we want to wait for the tipc connection to become ready
                                     // or unblocked. on the other, we want to pick up incoming events as soon as we
                                     // can...
