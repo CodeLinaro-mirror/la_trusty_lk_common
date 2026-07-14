@@ -245,8 +245,11 @@ struct VsockConnectionState {
     tx_since_rx: u64,
     rx_count: u64,
     rx_since_tx: u64,
-    rx_buffer: Box<[u8]>, // buffers data if the tipc connection blocks
-    rx_pending: usize,    // how many bytes to send when tipc unblocks
+    /// buffers data if the tipc connection blocks. This field is lazily allocated when the first
+    /// vsock data packet for a given connection is received. This avoids wasting memory on
+    /// connections that are accepted but never end up being used
+    rx_buffer: Option<Box<[u8]>>,
+    rx_pending: usize, // how many bytes to send when tipc unblocks
 }
 
 struct VsockConnection {
@@ -256,18 +259,11 @@ struct VsockConnection {
 
 impl VsockConnection {
     fn new(peer: VsockAddr, local_port: u32) -> Self {
-        // Make rx_buffer twice as large as the vsock connection rx buffer such
-        // that we can buffer pending messages if TIPC blocks.
-        //
-        // TODO: the ideal rx_buffer size depends on the connection so it might
-        // be worthwhile to dynamically re-size the buffer in response to tipc
-        // blocking or unblocking.
-        let rx_buffer_len = 2 * PAGE_SIZE;
         Self {
             metadata: VsockConnectionMetadata { peer, local_port },
             state: Mutex::new(VsockConnectionState {
                 status: VsockConnectionStatus::VsockOnly,
-                rx_buffer: vec![0u8; rx_buffer_len].into_boxed_slice(),
+                rx_buffer: None,
                 ..Default::default()
             }),
         }
@@ -306,8 +302,16 @@ impl VsockConnectionState {
                 || self.status == VsockConnectionStatus::TipcSendBlocked
         );
 
+        let iov_base = match &mut self.rx_buffer {
+            Some(buffer) => buffer.as_mut_ptr().cast::<c_void>(),
+            None => {
+                warn!("tried to forward data to TIPC connection before first vsock data packet");
+                return Err(LkError::ERR_BAD_STATE.into());
+            }
+        };
+
         let length = self.rx_pending;
-        let mut iov = iovec_kern { iov_base: self.rx_buffer.as_mut_ptr() as _, iov_len: length };
+        let mut iov = iovec_kern { iov_base, iov_len: length };
         let mut msg = ipc_msg_kern::new(&mut iov);
 
         // SAFETY:
@@ -880,12 +884,22 @@ where
         let mut state = connection.state.lock();
         assert_eq!(state.status, VsockConnectionStatus::Active);
 
+        // Make rx_buffer twice as large as the vsock connection rx buffer such
+        // that we can buffer pending messages if TIPC blocks.
+        //
+        // TODO: the ideal rx_buffer size depends on the connection so it might
+        // be worthwhile to dynamically re-size the buffer in response to tipc
+        // blocking or unblocking.
+        let rx_buffer_len = 2 * PAGE_SIZE;
+        let rx_buffer =
+            state.rx_buffer.get_or_insert_with(|| vec![0u8; rx_buffer_len].into_boxed_slice());
+
         // multiple messages may be available when we call recv but we want to forward
         // them on the tipc connection one by one. Pass a slice of the rx_buffer so
         // we only drain the number of bytes that correspond to a single vsock event.
         state.rx_pending = self
             .connection_manager
-            .recv(source, destination.port, &mut state.rx_buffer[..length])
+            .recv(source, destination.port, &mut rx_buffer[..length])
             .unwrap();
 
         // TODO: handle large messages properly
