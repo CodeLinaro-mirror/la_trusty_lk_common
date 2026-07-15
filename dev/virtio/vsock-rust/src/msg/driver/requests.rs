@@ -21,13 +21,18 @@
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#[cfg(feature = "virtio_msg_min_spec_version_alp0")]
+use crate::msg::driver::EventDelivery;
+use crate::msg::driver::NEXT_MSG_TOKEN;
+use crate::msg::{MemShareAttr, MAX_VIRTIO_MSG_SIZE};
 use crate::sys;
 #[cfg(feature = "virtio_msg_min_spec_version_dev2")]
 use crate::sys::VIRTIO_MSG_FFA_FEATURE_DIRECT_MSG_TX_SUPP;
 use crate::sys::VIRTIO_MSG_TYPE_RESPONSE;
-
-use crate::msg::driver::NEXT_MSG_TOKEN;
-use crate::msg::{MemShareAttr, MAX_VIRTIO_MSG_SIZE};
+#[cfg(feature = "virtio_msg_min_spec_version_alp0")]
+use crate::sys::{
+    VIRTIO_MSG_FFA_EVENT_DELIVERY_TYPE_NOTIF, VIRTIO_MSG_FFA_EVENT_DELIVERY_TYPE_POLL,
+};
 use crate::VsockVirtioFeatures;
 use arm_ffa::ARM_FFA_MSG_EXTENDED_ARGS_COUNT;
 use core::mem::{size_of, size_of_val};
@@ -149,6 +154,28 @@ impl VirtioMsgReq {
             |payload: &mut sys::bus_ffa_version| {
                 payload.bus_version = u32::from(version_minor) | (u32::from(version_major) << 16);
                 payload.transport_revision = transport_revision;
+            },
+        )
+    }
+
+    #[cfg(feature = "virtio_msg_min_spec_version_alp0")]
+    pub fn new_bus_event_configure(method: EventDelivery) -> Self {
+        let (ty, notify_id) = match method {
+            EventDelivery::Polling => (
+                VIRTIO_MSG_FFA_EVENT_DELIVERY_TYPE_POLL,
+                0, /* MBZ unless using FFA notifications */
+            ),
+            EventDelivery::Notifications(ffa_id) => {
+                (VIRTIO_MSG_FFA_EVENT_DELIVERY_TYPE_NOTIF, ffa_id)
+            }
+        };
+        Self::new_v2_req_with_payload(
+            sys::VIRTIO_MSG_FFA_BUS_EVENT_CONFIGURE,
+            None,
+            |payload: &mut sys::bus_event_configure| {
+                payload.type_ = ty.try_into().unwrap();
+                payload.reserved = 0; /* MBZ */
+                payload.notify_id = notify_id.try_into().unwrap();
             },
         )
     }
@@ -299,6 +326,10 @@ impl VirtioMsgReq {
         )
     }
 
+    pub fn new_bus_event_poll() -> Self {
+        Self::new_v2_req(sys::VIRTIO_MSG_FFA_BUS_EVENT_POLL, None)
+    }
+
     pub fn get_buf(&self) -> &[u64; ARM_FFA_MSG_EXTENDED_ARGS_COUNT] {
         &self.0
     }
@@ -395,6 +426,11 @@ impl VirtioMsgResp {
         self.read_v2_resp(sys::VIRTIO_MSG_FFA_BUS_VERSION)
     }
 
+    #[cfg(feature = "virtio_msg_min_spec_version_alp0")]
+    pub fn read_bus_event_configure(self) -> Result<sys::bus_event_configure_resp> {
+        self.read_v2_resp(sys::VIRTIO_MSG_FFA_BUS_EVENT_CONFIGURE)
+    }
+
     pub fn read_bus_get_devices(&self) -> Result<(sys::bus_get_devices_resp, &[u8])> {
         self.read_v2_resp_variable_size(sys::VIRTIO_MSG_BUS_GET_DEVICES)
     }
@@ -425,5 +461,17 @@ impl VirtioMsgResp {
 
     pub fn read_bus_area_share(self) -> Result<sys::bus_area_share_resp> {
         self.read_v2_resp(sys::VIRTIO_MSG_FFA_BUS_AREA_SHARE)
+    }
+
+    // VIRTIO_MSG_FFA_BUS_EVENT_POLL requests receive either the same poll message as a response or
+    // a VIRTIO_MSG_EVENT_* message. VIRTIO_MSG_EVENT_AVAIL can only be sent by the driver and vsock
+    // devices cannot change their config space so we should not receive VIRTIO_MSG_EVENT_CONFIG
+    // messages. This means that VIRTIO_MSG_EVENT_USED is the only response we can receive with a
+    // payload.
+    // TODO: Allow returning sys::event_config to support virtio devices other than vsock
+    pub fn read_bus_event_poll(self) -> Result<(u16, sys::event_used)> {
+        let dev_id = sys::virtio_msg::from_bytes(&self.buf).dev_id;
+        let virtio_evt = self.read_v2_resp(sys::VIRTIO_MSG_EVENT_USED)?;
+        Ok((dev_id, virtio_evt))
     }
 }
