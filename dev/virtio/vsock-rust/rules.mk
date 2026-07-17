@@ -9,6 +9,7 @@ MODULE_EXPORT_INCLUDES += \
 	$(LOCAL_DIR)/include
 
 MODULE_LIBRARY_DEPS := \
+	$(LKROOT)/lib/region_alloc \
 	trusty/kernel/lib/shared/peer_id/rust \
 	trusty/kernel/lib/rand/rust \
 	trusty/kernel/lib/trusty/rust \
@@ -153,7 +154,6 @@ MODULE_RUSTFLAGS += \
 	--cfg 'feature="device_tree"' \
 
 MODULE_LIBRARY_DEPS += \
-	$(LKROOT)/lib/region_alloc \
 	packages/modules/Virtualization/libs/libfdt \
 	trusty/kernel/lib/dtb_service/rust \
 

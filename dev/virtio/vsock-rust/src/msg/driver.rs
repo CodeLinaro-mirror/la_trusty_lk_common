@@ -21,7 +21,7 @@
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
-use crate::msg::driver::hal::{MsgHal, VsockMemAllocator};
+use crate::msg::driver::hal::MsgHal;
 use crate::msg::driver::requests::{VirtioMsgReq, VirtioMsgResp};
 use crate::msg::driver::transport::FFAMsgTransport;
 use crate::msg::VIRTIO_MSG_FFA_UUID;
@@ -41,6 +41,7 @@ use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU32, Ordering};
 use lazy_static::lazy_static;
 use log::{debug, error, info, warn};
+use region_alloc::RegionAllocator;
 use rust_support::init::lk_init_level;
 use rust_support::mmu::{ArchMmuFlags, PAGE_SIZE};
 use rust_support::sync::Mutex;
@@ -105,21 +106,19 @@ const VIRTIO_MSG_SHARED_MEMORY_SIZE: usize = {
     num_pages * page_size
 };
 
-#[derive(Debug)]
 struct SharedHeap {
     paddr: PhysAddr,
     vaddr: usize,
-    shared: bool,
-    allocator: VsockMemAllocator,
+    allocator: Option<RegionAllocator>,
 }
 
 impl SharedHeap {
     const fn new() -> Self {
-        Self { paddr: 0, vaddr: 0, shared: false, allocator: VsockMemAllocator::new() }
+        Self { paddr: 0, vaddr: 0, allocator: None }
     }
 
     fn init(&mut self, heap_size: usize, area_id: u16) -> Result<()> {
-        if self.shared {
+        if self.allocator.is_some() {
             return Err(LkError::ERR_ALREADY_STARTED);
         }
         let num_pages = heap_size / PAGE_SIZE as usize;
@@ -147,11 +146,11 @@ impl SharedHeap {
             VirtioMsgReq::new_bus_area_share(area_id, ffa_handle.get(), num_pages, arch_mmu_flags);
         send_virtio_msg_request(req)?;
 
-        self.allocator.init(num_pages)?;
+        let allocator = RegionAllocator::try_new(paddr..paddr + heap_size)?;
 
         self.paddr = paddr;
         self.vaddr = vaddr;
-        self.shared = true;
+        self.allocator = Some(allocator);
         Ok(())
     }
 }
