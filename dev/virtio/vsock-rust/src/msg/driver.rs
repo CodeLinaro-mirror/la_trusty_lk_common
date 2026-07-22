@@ -30,7 +30,8 @@ use crate::sys::{
 };
 #[cfg(feature = "virtio_msg_min_spec_version_dev2")]
 use crate::sys::{VIRTIO_MSG_FFA_BUS_VERSION_1_0, VIRTIO_MSG_REVISION_1};
-use crate::vsock::{vsock_init, MutexFactory, TransportKind};
+use crate::vsock::{MutexFactory, TransportKind, VsockDevice};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use arm_ffa::{
     msg_send_direct_req2, partition_info_get_count, partition_info_get_desc, FFAInitState,
@@ -43,8 +44,10 @@ use log::{debug, error, info, warn};
 use rust_support::init::lk_init_level;
 use rust_support::mmu::{ArchMmuFlags, PAGE_SIZE};
 use rust_support::sync::Mutex;
+use rust_support::thread;
+use rust_support::thread::Priority;
 use rust_support::{Error as LkError, LK_INIT_HOOK};
-use virtio_drivers_and_devices::device::socket::VirtIOSocket;
+use virtio_drivers_and_devices::device::socket::{VirtIOSocket, VsockConnectionManager};
 use virtio_drivers_and_devices::transport::DeviceType;
 use virtio_drivers_and_devices::{BufferDirection, PhysAddr};
 
@@ -350,10 +353,34 @@ fn driver_init() -> Result<()> {
                 error!("could not create VirtIOSocket {e:?}");
                 LkError::ERR_GENERIC
             })?;
-        vsock_init(driver, TransportKind::DriverFFAMsg(ffa_id), None).map_err(|e| {
-            error!("vsock_init failed {e:?}");
-            LkError::ERR_GENERIC
-        })?;
+        let transport_kind = TransportKind::DriverFFAMsg(ffa_id);
+        let manager = VsockConnectionManager::new_with_capacity(driver, 4096);
+        let device_for_rx = Arc::new(VsockDevice::new(manager, transport_kind));
+        let device_for_tx = device_for_rx.clone();
+
+        // In some builds, stack overflows can occur on both threads when using 4k stacks
+        let stack_size = 8192usize;
+        thread::Builder::new()
+            .name(c"virtio_vsock_rx")
+            .priority(Priority::HIGH)
+            .stack_size(stack_size)
+            .spawn(move || {
+                let ret = crate::vsock::vsock_rx_loop(device_for_rx, transport_kind, None);
+                error!("vsock_rx_loop returned {ret:?}");
+                ret.err().unwrap_or(LkError::NO_ERROR.into()).into_c()
+            })
+            .expect("Failed to spawn thread for virtio_vsock_rx loop");
+
+        thread::Builder::new()
+            .name(c"virtio_vsock_tx")
+            .priority(Priority::HIGH)
+            .stack_size(stack_size)
+            .spawn(move || {
+                let ret = crate::vsock::vsock_tx_loop(device_for_tx, transport_kind, None, None);
+                error!("vsock_tx_loop returned {ret:?}");
+                ret.err().unwrap_or(LkError::NO_ERROR.into()).into_c()
+            })
+            .expect("Failed to spawn thread for virtio_vsock_tx loop");
     }
 
     Ok(())
