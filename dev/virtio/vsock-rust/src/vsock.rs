@@ -1214,9 +1214,15 @@ where
                                     }
                                     // NOTE: on one hand, we want to wait for the tipc connection to become ready
                                     // or unblocked. on the other, we want to pick up incoming events as soon as we
-                                    // can...
+                                    // can. As a compromise we sleep here if there was only one pending vsock event
+                                    // at the start of the iteration. Note that we may have received other vsock
+                                    // packets during this iteration so those will be handled after the sleep.
+                                    // Sleeping conditionally should reduce the chance of filling the virtqueue
+                                    // though which we initialize with only 8 descriptors.
                                     // TODO: We could wait on an event here rather than sleeping until tipc is ready.
-                                    sleep(TEN_MS);
+                                    if pending.len() == 1 {
+                                        sleep(TEN_MS);
+                                    }
                                     Ok(())
                                 }
                             }
