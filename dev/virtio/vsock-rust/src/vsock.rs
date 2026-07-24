@@ -162,17 +162,6 @@ pub(crate) enum TransportKind {
 }
 
 impl TransportKind {
-    /// Returns true iff the transport type causes the rx event to be signaled
-    /// which means we don't have to wait on the rx event with a timeout (poll).
-    fn signals_rx_event(&self) -> bool {
-        match self {
-            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-            Self::DriverPCI => true,
-            Self::DeviceFFAMsg(..) => true,
-            _ => false,
-        }
-    }
-
     fn get_name(&self) -> String {
         match self {
             Self::DeviceFFAMsg(id) => alloc::format!("ffa_device_{id}"),
@@ -1037,6 +1026,7 @@ pub(crate) fn vsock_rx_loop<M>(
     device: Arc<VsockDevice<M>>,
     transport_kind: TransportKind,
     _vm_ref: Option<VmRef>,
+    use_polling: bool,
 ) -> Result<(), Error>
 where
     M: VsockManager,
@@ -1067,11 +1057,11 @@ where
                 return Ok(());
             }
 
-            let res = if transport_kind.signals_rx_event() {
+            let res = if use_polling {
+                device.rx_event.event.wait_timeout(TEN_MS)
+            } else {
                 device.rx_event.event.wait();
                 Ok(())
-            } else {
-                device.rx_event.event.wait_timeout(TEN_MS)
             };
             match res {
                 Ok(()) => {
@@ -1700,7 +1690,6 @@ pub(crate) fn vsock_init<T: Transport + 'static + Send, H: Hal + 'static>(
             // Register interrupt handler when using PCI transport
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             let device_for_rx_ptr = if let Some(vector) = _irq_vector {
-                assert!(transport_kind.signals_rx_event());
                 let device_for_rx_ptr = Arc::<VsockDevice<_>>::into_raw(device_for_rx.clone());
 
                 // SAFETY:
@@ -1746,11 +1735,12 @@ pub(crate) fn vsock_init<T: Transport + 'static + Send, H: Hal + 'static>(
                 None
             };
 
-            let res = vsock_rx_loop(device_for_rx, transport_kind, None)
-                .inspect_err(|err| error!("vsock_rx_loop returned {err:?}"))
-                .err()
-                .unwrap_or(LkError::NO_ERROR.into())
-                .into_c();
+            let res =
+                vsock_rx_loop(device_for_rx, transport_kind, None, false /* use_polling */)
+                    .inspect_err(|err| error!("vsock_rx_loop returned {err:?}"))
+                    .err()
+                    .unwrap_or(LkError::NO_ERROR.into())
+                    .into_c();
 
             // If we installed an interrupt handler, de-register it to remove
             // the pointer to the `VsockDevice` used as the handler argument.

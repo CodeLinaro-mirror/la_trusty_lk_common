@@ -56,6 +56,7 @@ mod requests;
 mod transport;
 
 type Result<T> = core::result::Result<T, LkError>;
+type DeviceId = u16;
 
 #[cfg(feature = "virtio_msg_min_spec_version_alp0")]
 #[derive(Debug, PartialEq, Eq, Copy, Clone)]
@@ -224,7 +225,7 @@ fn negotiate_version() -> Result<BusFFAVersionResp> {
 }
 
 // Enumerate devices and return a Vec with the IDs of the devices available.
-fn enumerate_devices() -> Result<Vec<u16>> {
+fn enumerate_devices() -> Result<Vec<DeviceId>> {
     let mut device_ids = Vec::new();
     debug!("enumerating virtio-msg devices");
     // virtio-msg spec 4.4.7.1: The offset and number of device numbers requested MUST be
@@ -365,7 +366,12 @@ fn driver_init() -> Result<()> {
             .priority(Priority::HIGH)
             .stack_size(stack_size)
             .spawn(move || {
-                let ret = crate::vsock::vsock_rx_loop(device_for_rx, transport_kind, None);
+                let ret = crate::vsock::vsock_rx_loop(
+                    device_for_rx,
+                    transport_kind,
+                    None,
+                    true, /* use_polling */
+                );
                 error!("vsock_rx_loop returned {ret:?}");
                 ret.err().unwrap_or(LkError::NO_ERROR.into()).into_c()
             })
