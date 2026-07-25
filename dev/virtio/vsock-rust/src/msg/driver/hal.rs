@@ -23,86 +23,10 @@
 
 use crate::msg::driver::{SharedHeap, INITIAL_AREA_ID, MAIN_HEAP};
 use crate::msg::{area_id_and_offset, bus_address, BusAddress};
-use alloc::vec::Vec;
 use core::ptr::{copy_nonoverlapping, NonNull};
 use rust_support::mmu::PAGE_SIZE;
-use rust_support::Error as LkError;
+use rust_support::paddr_t;
 use virtio_drivers_and_devices::{BufferDirection, Hal, PhysAddr};
-
-type PageIdx = usize;
-
-/// A basic allocator for the vsock driver's shared memory.
-///
-/// It rounds allocations up to a multiple of a page and supports block sizes of one and two pages.
-/// The first `Self::DOUBLE_BLOCK_PAGES` pages are used for two page blocks and the rest are for one
-/// page blocks.
-#[derive(Debug)]
-pub struct VsockMemAllocator {
-    num_pages: usize,
-    free_double_blocks: Vec<PageIdx>,
-    free_single_blocks: Vec<PageIdx>,
-}
-
-impl VsockMemAllocator {
-    // This vsock driver uses two pages for the three virtqueues, and one page for the 8 rx
-    // descriptor buffers so we need at least 14 pages.
-    const MINIMUM_PAGES: usize = 14;
-
-    // Only the virtqueues use double-page allocations so we reserve the first 6 pages for the 3
-    // vsock queues
-    const DOUBLE_BLOCK_PAGES: usize = 6;
-
-    pub const fn new() -> Self {
-        Self { num_pages: 0, free_double_blocks: Vec::new(), free_single_blocks: Vec::new() }
-    }
-
-    pub fn init(&mut self, num_pages: usize) -> Result<(), LkError> {
-        if self.num_pages != 0 {
-            return Err(LkError::ERR_ALREADY_STARTED);
-        }
-        if num_pages < Self::MINIMUM_PAGES {
-            return Err(LkError::ERR_NOT_ENOUGH_BUFFER);
-        }
-        self.num_pages = num_pages;
-        for i in (0..Self::DOUBLE_BLOCK_PAGES).step_by(2) {
-            self.free_double_blocks.push(i);
-        }
-        for i in Self::DOUBLE_BLOCK_PAGES..num_pages {
-            self.free_single_blocks.push(i);
-        }
-        Ok(())
-    }
-
-    pub fn allocate(&mut self, num_pages: usize) -> Result<PageIdx, LkError> {
-        let free_blocks = match num_pages {
-            1 => &mut self.free_single_blocks,
-            2 => &mut self.free_double_blocks,
-            _ => return Err(LkError::ERR_NOT_SUPPORTED),
-        };
-        let new_alloc = free_blocks.pop();
-        match new_alloc {
-            Some(alloc) => Ok(alloc),
-            None => Err(LkError::ERR_NO_MEMORY),
-        }
-    }
-
-    pub fn deallocate(&mut self, page_idx: PageIdx) -> Result<(), LkError> {
-        if self.free_double_blocks.contains(&page_idx)
-            || self.free_single_blocks.contains(&page_idx)
-        {
-            return Err(LkError::ERR_INVALID_ARGS);
-        }
-        let free_blocks = if page_idx < Self::DOUBLE_BLOCK_PAGES {
-            &mut self.free_double_blocks
-        } else if page_idx < self.num_pages {
-            &mut self.free_single_blocks
-        } else {
-            return Err(LkError::ERR_INVALID_ARGS);
-        };
-        free_blocks.push(page_idx);
-        Ok(())
-    }
-}
 
 pub struct MsgHal;
 
@@ -114,23 +38,21 @@ impl MsgHal {
         heap: &mut SharedHeap,
         num_pages: usize,
     ) -> Option<(PhysAddr, NonNull<u8>, BusAddress)> {
-        let page_idx = match heap.allocator.allocate(num_pages) {
-            Ok(idx) => idx,
-            Err(_) => return None,
-        };
-        let offset = page_idx * (PAGE_SIZE as usize);
-        let vaddr = NonNull::new((heap.vaddr + offset) as *mut u8).unwrap();
-        let paddr = heap.paddr + offset;
+        let size = num_pages * (PAGE_SIZE as usize);
+        let align = PAGE_SIZE as paddr_t;
+        let allocator = heap.allocator.as_mut()?;
+        let (paddr, vaddr) = allocator.alloc(size, align, false)?;
+        let offset = paddr - allocator.region().start;
         let bus_addr = bus_address(INITIAL_AREA_ID, offset as u64);
-        let addrs = (paddr, vaddr, bus_addr);
-        Some(addrs)
+        Some((paddr, vaddr, bus_addr))
     }
 
     fn deallocate(heap: &mut SharedHeap, bus_addr: BusAddress) {
-        let (_area_id, offset) = area_id_and_offset(bus_addr);
-        assert!(offset % u64::from(PAGE_SIZE) == 0);
-        let page_idx = offset / u64::from(PAGE_SIZE);
-        heap.allocator.deallocate(page_idx as usize).expect("allocation not found");
+        let (area_id, offset) = area_id_and_offset(bus_addr);
+        assert_eq!(area_id, INITIAL_AREA_ID);
+        let allocator = heap.allocator.as_mut().expect("allocator not initialized");
+        let paddr = allocator.region().start + offset as paddr_t;
+        allocator.dealloc(paddr);
     }
 }
 
