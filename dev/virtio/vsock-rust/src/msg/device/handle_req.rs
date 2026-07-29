@@ -393,6 +393,16 @@ impl VirtioMsgDevice {
                     sm::intc_raise_doorbell_irq(); // make sure signaled thread runs
                 }
             }
+            VirtioMsgPayload::EventPoll => {
+                // If there is at least one queued virtio used event, write the oldest one to the
+                // request/response buffer. Otherwise leave the buffer unchanged so the response
+                // contains the same VIRTIO_MSG_EVENT_POLL message that was in the request.
+                if let Some(virtio_used_evt) =
+                    self.state.lock_unsaved().virtio_event_queue.pop_back()
+                {
+                    resp.write_event_used(0 /* dev_id */, virtio_used_evt.vqueue_idx);
+                }
+            }
             VirtioMsgPayload::UnknownBusReq(req_id) => {
                 error!("ignoring virtio-msg bus request with unknown id {req_id:x?}");
             }

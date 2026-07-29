@@ -37,6 +37,7 @@ use crate::vsock::VsockDevice;
 use crate::vsock::VsockRxEvent;
 use crate::FFAClientId;
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::ffi::CString;
 use alloc::string::ToString;
 use alloc::sync::Arc;
@@ -108,6 +109,11 @@ struct VirtQueue {
 }
 
 #[derive(Debug)]
+struct VirtioUsedEvent {
+    pub vqueue_idx: u16,
+}
+
+#[derive(Debug)]
 struct DeviceState {
     status: u32,
     // These are only boxed to avoid large temporaries on the stack
@@ -116,6 +122,7 @@ struct DeviceState {
 
     vqueues: [Option<VirtQueue>; 3],
     threads_started: bool,
+    virtio_event_queue: VecDeque<VirtioUsedEvent>,
 }
 
 impl DeviceState {
@@ -135,6 +142,11 @@ impl DeviceState {
             share_requests.push(None);
         }
         let share_requests = share_requests.into_boxed_slice().try_into().unwrap();
+        // We only emulate a single vsock device so allocate an entry for each descriptor in the
+        // three virtqueues to avoid having to allocate while holding the spinlock protecting this
+        // DeviceState instance.
+        let virtio_event_queue =
+            VecDeque::with_capacity((VSOCK_QUEUE_SIZE * 3).try_into().unwrap());
 
         Self {
             status: 0,
@@ -142,6 +154,7 @@ impl DeviceState {
             share_requests,
             vqueues: [None, None, None],
             threads_started: false,
+            virtio_event_queue,
         }
     }
 

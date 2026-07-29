@@ -26,7 +26,7 @@ use crate::msg::device::VSOCK_QUEUE_SIZE;
 #[cfg(feature = "virtio_msg_min_spec_version_alp0")]
 use crate::msg::MAX_NUM_SHM;
 use crate::sys;
-use crate::sys::{VIRTIO_MSG_TYPE_BUS, VIRTIO_MSG_TYPE_RESPONSE};
+use crate::sys::{VIRTIO_MSG_EVENT_USED, VIRTIO_MSG_TYPE_BUS, VIRTIO_MSG_TYPE_RESPONSE};
 use crate::VsockVirtioFeatures;
 use arm_ffa::ARM_FFA_MSG_EXTENDED_ARGS_COUNT;
 use core::mem::{size_of, size_of_val};
@@ -53,6 +53,7 @@ pub enum VirtioMsgPayload {
     AreaShare(sys::bus_area_share),
     AreaUnshare(sys::bus_area_unshare),
     EventAvailable(sys::event_avail),
+    EventPoll,
     // Contains the ID for a bus request not defined by the virtio-msg spec
     UnknownBusReq(u32),
     // Contains the ID for a virtio request not defined by the virtio-msg spec
@@ -134,6 +135,7 @@ impl VirtioMsgReq<'_> {
                 sys::VIRTIO_MSG_FFA_BUS_AREA_UNSHARE => {
                     VirtioMsgPayload::AreaUnshare(self.get_v2_payload())
                 }
+                sys::VIRTIO_MSG_FFA_BUS_EVENT_POLL => VirtioMsgPayload::EventPoll,
                 _ => VirtioMsgPayload::UnknownBusReq(id),
             }
         } else {
@@ -353,5 +355,16 @@ impl VirtioMsgResp<'_> {
         let resp = self.as_mut_v2_payload::<sys::bus_area_unshare_resp>();
         resp.area_id = area_id;
         resp.result = if success { 0 } else { 1 };
+    }
+
+    pub fn write_event_used(mut self, dev_id: u16, queue: u16) {
+        let resp = self.as_mut_v2_payload::<sys::event_used>();
+        resp.index = u32::from(queue);
+
+        // Unlike other virtio-msg responses VIRTIO_MSG_EVENT_USED is written as a response to
+        // VIRTIO_MSG_FFA_BUS_EVENT_POLL so we need to fix up the IDs in the virtio-msg header
+        let hdr = sys::virtio_msg::from_bytes_mut(self.buf);
+        hdr.msg_id = VIRTIO_MSG_EVENT_USED.try_into().unwrap();
+        hdr.dev_id = dev_id;
     }
 }
