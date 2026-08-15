@@ -46,6 +46,7 @@ use alloc::vec::Vec;
 use arm_ffa::register_direct_req2_handler;
 use core::ffi::c_uint;
 use core::sync::atomic::AtomicBool;
+use core::sync::atomic::AtomicU32;
 use core::sync::atomic::Ordering;
 use extmem::ext_mem_obj_id_t;
 use extmem::ExtMemObj;
@@ -198,6 +199,10 @@ pub struct VirtioMsgDevice {
     // Store `rx_loop` event separately so we can access it safely from an interrupt
     // handler (interrupts disabled) which is not possible with a `Mutex`.
     rx_loop_evt: IRQSpinLock<Option<Arc<VsockRxEvent>>>,
+
+    // The virtio-msg bus constrains the notification bit number to a u16 so we only use the lower
+    // 16 bits and treat the upper 16 as a sentinel for the uninitialized case.
+    ffa_notification_bit: AtomicU32,
 }
 
 impl VirtioMsgDevice {
@@ -217,6 +222,9 @@ impl VirtioMsgDevice {
             peer_dying: AtomicBool::new(false),
             vsock_evts: Mutex::new(None),
             rx_loop_evt: IRQSpinLock::new_irq(None),
+            // The virtio-msg bus sends the notification bit as a u16 so we use the upper 16 bits as
+            // a sentinel
+            ffa_notification_bit: AtomicU32::new(u32::MAX),
         }
     }
 
